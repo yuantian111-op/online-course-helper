@@ -1,0 +1,103 @@
+{
+  "manifest_version": 3,
+  "name": "网课助手（学习通 + 知到）",
+  "version": "1.2.7",
+  "description": "超星学习通与智慧树·知到的课程自动化：自动播放视频、防暂停、自动下一节、弹题作答、章节测验自动答题（本地题库 + AI）。",
+  "minimum_chrome_version": "111",
+
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "scripting",
+    "tabs",
+    "alarms"
+  ],
+
+  "host_permissions": [
+    "*://*.chaoxing.com/*",
+    "*://chaoxing.com/*",
+    "*://*.zhihuishu.com/*",
+    "*://zhihuishu.com/*",
+    "https://api.deepseek.com/*"
+  ],
+
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+
+  "background": {
+    "service_worker": "src/bg.js"
+  },
+
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.chaoxing.com/*",
+        "*://chaoxing.com/*",
+        "*://*.zhihuishu.com/*",
+        "*://zhihuishu.com/*"
+      ],
+      "js": ["src/inject.js"],
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://*.chaoxing.com/*",
+        "*://chaoxing.com/*",
+        "*://*.zhihuishu.com/*",
+        "*://zhihuishu.com/*"
+      ],
+      "js": [
+        "src/shared.js",
+        "src/common.js",
+        "src/panel.js",
+        "src/sites/index.js",
+        "src/sites/chaoxing.js",
+        "src/sites/zhihuishu.js",
+        "src/engine.js",
+        "src/quiz.js",
+        "src/video.js",
+        "src/zhs/quiz.js",
+        "src/zhs/video.js",
+        "src/main.js"
+      ],
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_idle"
+    }
+  ],
+
+  "web_accessible_resources": [
+    {
+      "resources": ["src/panel.css"],
+      "matches": [
+        "*://*.chaoxing.com/*",
+        "*://chaoxing.com/*",
+        "*://*.zhihuishu.com/*",
+        "*://zhihuishu.com/*"
+      ]
+    }
+  ],
+
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "学习通课程助手",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+
+  "options_page": "options.html",
+
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
