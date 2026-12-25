@@ -99,7 +99,7 @@
     wrap.innerHTML = `
       <div class="head" part="head">
         <span class="dot" data-el="dot"></span>
-        <span class="title">学习通助手</span>
+        <span class="title">网课助手</span>
         <span class="sub" data-el="sub">就绪</span>
         <button class="iconbtn" data-el="min" title="折叠/展开">−</button>
       </div>
@@ -138,6 +138,7 @@
           <div class="row">
             <button class="btn primary" data-act="run">▶ 开始</button>
             <button class="btn" data-act="quiz">📝 答本页</button>
+            <button class="btn ghost" data-act="vision" title="对当前页截图，让模型直接看题（题干加密时用这个）">👁</button>
             <button class="btn ghost" data-act="diag" title="生成诊断报告并复制到剪贴板">🩺</button>
             <button class="btn ghost" data-act="options" title="设置">⚙</button>
           </div>
@@ -228,6 +229,21 @@
     shadow.querySelector('[data-act=quiz]').addEventListener('click', () => {
       window.dispatchEvent(new CustomEvent('cxh:quiz-now'));
     });
+    // 手动触发一次「截图看题」：题干加密、或自动答题没动静时，这是最直接的兜底
+    shadow.querySelector('[data-act=vision]').addEventListener('click', async () => {
+      const btn = shadow.querySelector('[data-act=vision]');
+      btn.disabled = true;
+      try {
+        if (!CXH.quiz || !CXH.quiz.runVision) throw new Error('答题模块没加载');
+        const r = await CXH.quiz.runVision({ force: true });
+        CXH.log(r && r.message ? r.message : '截图看题已执行');
+      } catch (e) {
+        CXH.log('截图看题失败：' + ((e && e.message) || e));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     shadow.querySelector('[data-act=options]').addEventListener('click', () => {
       CXH.send('CXH_OPEN_OPTIONS').catch(() => {});
     });
@@ -448,12 +464,57 @@
       questionLi: q('.questionLi'),
       examPaper: q('.examPaper_subject'),
       nodeLab: q('.subject_node .nodeLab'),
+      fontSecret: q('.font-cxsecret'),
       vqSubmit: has('#videoquiz-submit'),
       yidun: has('.yidun_popup'),
       zhsChapter: q('.chapter-item'),
       zhsChildVideo: q('.child-info.hasvideo'),
       zhsCard: q('.chapter-content-second'),
       beacon: document.documentElement.getAttribute('data-cxh-status') || '',
+      quizState: (function () {
+        try {
+          if (CXH.quiz && CXH.quiz.quizState) return CXH.quiz.quizState();
+        } catch (_) {}
+        return '';
+      })(),
+      catalogActiveText: (function () {
+        try {
+          const a = document.querySelector('.posCatalog_active');
+          return a ? CXH.text(a).slice(0, 60) : '';
+        } catch (_) { return ''; }
+      })(),
+      emptyText: (function () {
+        try {
+          let t = document.body ? document.body.innerText : '';
+          try {
+            const f = document.querySelector('#iframe');
+            const d = f && f.contentDocument;
+            if (d && d.body) t += ' ' + (d.body.innerText || '');
+          } catch (_) {}
+          return t.indexOf('暂无内容') >= 0 ? '暂无内容' : '';
+        } catch (_) { return ''; }
+      })(),
+      nextBtns: (function () {
+        const out = [];
+        try {
+          for (const el of document.querySelectorAll('a, button, span, div, li')) {
+            const t = CXH.text(el);
+            if (!t || t.length > 16) continue;
+            if (!/^(下一节|下一章|下一课|下一个)[\s>»→·]*$/.test(t)) continue;
+            let r = { left: 0, top: 0, width: 0, height: 0 };
+            try { r = el.getBoundingClientRect(); } catch (_) {}
+            out.push({
+              tag: el.tagName,
+              cls: String(el.className || '').slice(0, 60),
+              text: t,
+              vis: CXH.visible(el),
+              rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+            });
+            if (out.length >= 8) break;
+          }
+        } catch (_) {}
+        return out;
+      })(),
     };
   }
 
@@ -533,6 +594,9 @@
     L.push('  倍速=' + cv.playbackRate + ' 静音方式=' + cv.silenceMode + ' 弹题=' + cv.popupQuiz);
     L.push('  自动答题=' + cq.autoFill + ' 自动提交=' + cq.autoSubmit + ' 答案来源=' + (cq.answerSourceOrder || []).join(','));
     L.push('  AI=' + ((c.ai && c.ai.enabled) ? ('开 模型=' + c.ai.model) : '关'));
+    L.push('  看图答题=' + ((c.ai && c.ai.vision !== false) ? '开' : '关') +
+      ' 视觉模型=' + ((c.ai && (c.ai.visionModel || c.ai.model)) || '-') +
+      ' 单次最多 ' + ((c.ai && c.ai.visionBatch) || 6) + ' 张');
 
     L.push('');
     L.push('[顶层本帧]');
@@ -541,11 +605,36 @@
       '  iframe=' + own.iframes);
     L.push('  .ans-attach-ct=' + own.ansAttach + '  已完成=' + own.ansFinished +
       '  coursetree=' + yn(own.coursetree) + '  目录项=' + own.posCatalog + '  当前=' + own.posActive);
+    L.push('  当前目录文字=' + (own.catalogActiveText || '（空）') + '  空内容=' + (own.emptyText || '否'));
+    L.push('  「下一节」候选: ' + JSON.stringify(own.nextBtns || []));
     L.push('  .TiMu=' + own.tiMu + '  .questionLi=' + own.questionLi +
       '  .examPaper_subject=' + own.examPaper + '  .nodeLab=' + own.nodeLab);
     L.push('  知到目录: .chapter-item=' + own.zhsChapter + ' .child-info.hasvideo=' + own.zhsChildVideo +
       ' .chapter-content-second=' + own.zhsCard);
     L.push('  状态信标: ' + (own.beacon || '（空）'));
+    L.push('  字体加密题干=' + own.fontSecret + ' 处');
+    // 顶层没有题、也没有加密题干是正常的：题在卡片的孙 iframe 里。
+    // 这里明说一句，否则看报告的人会以为"页面上没题"。
+    if (own.tiMu === 0 && own.questionLi === 0 && own.ansAttach > 0) {
+      L.push('  （本帧没有题目，但有 ' + own.ansAttach + ' 个任务点卡片 —— 题在内嵌的作业 iframe 里，看下面的子 frame）');
+    }
+
+    // 字体加密是「题库永远命中 0」的根因，诊断里必须能一眼看到反查结果
+    if (CXH.quiz && CXH.quiz.fontState) {
+      try {
+        const fs2 = CXH.quiz.fontState();
+        L.push('  字体反查: ' + (fs2.ok ? '成功（已还原 ' + fs2.mapped + ' 个码位）' : '未完成') +
+          (fs2.detail ? ' · ' + String(fs2.detail).slice(0, 80) : ''));
+      } catch (_) {}
+    }
+    if (CXH.font && CXH.font.status) {
+      try {
+        const fst = CXH.font.status();
+        L.push('  反查环境: canvas=' + yn(fst.hasCanvas) +
+          ' 本机参照字体=' + (fst.families || []).slice(0, 4).join('/') +
+          ' 已抓到字体URL=' + fst.urls + ' 条 · CSS @font-face=' + fst.cssFaces + ' 条');
+      } catch (_) {}
+    }
 
     L.push('');
     L.push('[主世界 inject.js]');
@@ -600,6 +689,12 @@
             ' 高度 ' + s.sh + '/' + s.ch + ' @' + s.top);
         });
       }
+      if (r.fontSecret > 0) {
+        L.push('     ⚠ 本帧有 ' + r.fontSecret + ' 处加密题干');
+      }
+      if (r.quizState) L.push('     答题状态: ' + r.quizState);
+      if (r.emptyText) L.push('     空内容: ' + r.emptyText + '  当前目录: ' + (r.catalogActiveText || '（空）'));
+      if (r.nextBtns && r.nextBtns.length) L.push('     下一节候选: ' + JSON.stringify(r.nextBtns));
       L.push('     ' + String(r.url || '').slice(0, 150));
       // 这一帧自己的日志（最关键：播放器接没接管、倍速设没设上都在这里）
       if (r.logs && r.logs.length) {

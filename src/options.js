@@ -40,6 +40,9 @@
     ['ai-baseUrl', 'ai.baseUrl', 'text'],
     ['ai-apiKey', 'ai.apiKey', 'text'],
     ['ai-model', 'ai.model', 'text'],
+    ['ai-vision', 'ai.vision', 'bool'],
+    ['ai-visionModel', 'ai.visionModel', 'text'],
+    ['ai-visionTimeout', 'ai.visionTimeoutMs', 'sec'],
     ['ai-timeout', 'ai.timeoutMs', 'sec'],
     ['ai-maxTokens', 'ai.maxTokens', 'num'],
 
@@ -296,6 +299,37 @@
     }
   }
 
+  /**
+   * 测试截图：直接对当前活动标签页截一张，看能不能拿到图。
+   * 截图失败一般是① 页面不是 http(s)（chrome:// 之类）② 窗口最小化。
+   * 这只是自检，不发请求、不花钱。
+   */
+  async function testVision() {
+    const btn = $('btn-vision-test');
+    const msg = $('vision-msg');
+    const st = $('vision-test-state');
+    btn.disabled = true;
+    st.textContent = '正在截图…';
+    hideMsg(msg);
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tab = tabs[0];
+      if (!tab) throw new Error('没有活动标签页');
+      if (!/^https?:/i.test(tab.url || '')) throw new Error('当前页面不是普通网页（' + String(tab.url || '').slice(0, 40) + '），换一个课程页再测');
+      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 70 });
+      if (!dataUrl) throw new Error('没有拿到图片');
+      const kb = Math.round(dataUrl.length / 1024);
+      showMsg(msg, '截图成功 ✓\n当前页面：' + String(tab.title || '').slice(0, 40) +
+        '\n图片大小：约 ' + kb + ' KB（JPEG）\n\n说明：视觉答题时还会按题目区域裁剪并缩放到长边 1280，实际每张约 120~200 KB。', 'ok');
+      st.textContent = '';
+    } catch (e) {
+      showMsg(msg, '截图失败 ✗\n' + e.message, 'err');
+      st.textContent = '';
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   /* ------------------------------------------------------------------ *
    * 事件
    * ------------------------------------------------------------------ */
@@ -303,6 +337,7 @@
     $('btn-save').addEventListener('click', () => save(false));
     $('btn-reload').addEventListener('click', () => { load().then(refreshStats); });
     $('btn-test').addEventListener('click', testAi);
+    $('btn-vision-test').addEventListener('click', testVision);
     $('btn-export').addEventListener('click', exportBank);
     $('btn-import').addEventListener('click', () => importBank('replace'));
     $('btn-import-merge').addEventListener('click', () => importBank('merge'));

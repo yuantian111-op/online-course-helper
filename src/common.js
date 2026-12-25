@@ -39,21 +39,42 @@
   /* ------------------------------------------------------------------ *
    * 与后台通信
    * ------------------------------------------------------------------ */
-  CXH.send = function send(type, payload) {
+  CXH.send = function send(type, payload, opts) {
+    // MV3 后台 Service Worker 可能刚好被浏览器回收：第一次 sendMessage 无响应
+    // 或返回「message port closed」是瞬时状态，稍等重发一次即可，不该让整题直接没答案。
+    // 业务层明确返回的 { ok:false } 不重试（那是配置/参数错误）。
+    const maxAttempts = (opts && opts.retries) || 2;
     return new Promise((resolve, reject) => {
-      let done = false;
-      try {
-        chrome.runtime.sendMessage({ type, payload }, (res) => {
-          done = true;
-          const err = chrome.runtime.lastError;
-          if (err) return reject(new Error(err.message || '扩展后台无响应'));
-          if (!res) return reject(new Error('扩展后台无响应（可能刚被浏览器回收，重试一次）'));
-          if (!res.ok) return reject(new Error(res.error || '未知错误'));
-          resolve(res.data);
-        });
-      } catch (e) {
-        if (!done) reject(e);
-      }
+      let attempt = 0;
+      const attemptOnce = () => {
+        attempt++;
+        let done = false;
+        const retryOrReject = (msg) => {
+          if (attempt < maxAttempts) {
+            setTimeout(attemptOnce, 180 * attempt);
+            return;
+          }
+          reject(new Error(msg));
+        };
+        try {
+          chrome.runtime.sendMessage({ type, payload }, (res) => {
+            done = true;
+            const err = chrome.runtime.lastError;
+            if (err) return retryOrReject(err.message || '扩展后台无响应');
+            if (!res) return retryOrReject('扩展后台无响应（可能刚被浏览器回收，已重试）');
+            if (!res.ok) return reject(new Error(res.error || '未知错误'));
+            resolve(res.data);
+          });
+        } catch (e) {
+          if (!done) {
+            const msg = String((e && e.message) || e);
+            // 扩展刚被重载的旧标签页，重发也没有意义
+            if (/context invalidated/i.test(msg)) return reject(e);
+            retryOrReject(msg);
+          }
+        }
+      };
+      attemptOnce();
     });
   };
 
@@ -206,15 +227,75 @@
   CXH.realClick = function realClick(el) {
     if (!el) return false;
     try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (_) {}
-    const opts = { bubbles: true, cancelable: true, view: window };
+    let win = window;
+    try { win = (el.ownerDocument && el.ownerDocument.defaultView) || window; } catch (_) {}
+    let r = { left: 0, top: 0, width: 0, height: 0 };
+    try { r = el.getBoundingClientRect(); } catch (_) {}
+    const opts = {
+      bubbles: true, cancelable: true, view: win, button: 0,
+      clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+    };
     try {
-      el.dispatchEvent(new MouseEvent('mousedown', opts));
-      el.dispatchEvent(new MouseEvent('mouseup', opts));
-      el.dispatchEvent(new MouseEvent('click', opts));
+      if (typeof win.PointerEvent === 'function') {
+        const pOpts = Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, opts);
+        el.dispatchEvent(new win.PointerEvent('pointerover', pOpts));
+        el.dispatchEvent(new win.PointerEvent('pointerenter', pOpts));
+        el.dispatchEvent(new win.PointerEvent('pointerdown', pOpts));
+        el.dispatchEvent(new win.PointerEvent('pointerup', pOpts));
+      }
+    } catch (_) {}
+    try {
+      const M = win.MouseEvent || MouseEvent;
+      el.dispatchEvent(new M('mouseover', opts));
+      el.dispatchEvent(new M('mousedown', opts));
+      try { el.focus && el.focus(); } catch (_) {}
+      el.dispatchEvent(new M('mouseup', opts));
+      el.dispatchEvent(new M('click', opts));
     } catch (_) {
       try { el.click(); } catch (_) { return false; }
     }
     return true;
+  };
+
+  CXH.clickTargetFor = function (el) {
+    let cur = el;
+    for (let i = 0; i < 8 && cur; i++) {
+      try {
+        const tag = cur.tagName;
+        const role = cur.getAttribute && cur.getAttribute('role');
+        const cn = String(cur.className || '');
+        if (tag === 'A' || tag === 'BUTTON' || role === 'button' || cur.onclick ||
+            /(^|\s)(btn|button|next|prev|cmd)(\s|$)/i.test(cn)) return cur;
+      } catch (_) {}
+      cur = cur.parentElement;
+    }
+    return el;
+  };
+
+  CXH.deepRoots = function (root, depth) {
+    const out = [];
+    const d0 = depth || 0;
+    const seen = [];
+    function walk(scope, depth) {
+      if (!scope || depth > 3) return;
+      if (seen.indexOf(scope) >= 0) return;
+      seen.push(scope);
+      out.push(scope);
+      let all = [];
+      try { all = scope.querySelectorAll('*'); } catch (_) { return; }
+      for (const el of all) {
+        try { if (el.shadowRoot) walk(el.shadowRoot, depth + 1); } catch (_) {}
+      }
+      if (scope.querySelectorAll) {
+        try {
+          for (const f of scope.querySelectorAll('iframe')) {
+            try { if (f.contentDocument) walk(f.contentDocument, depth + 1); } catch (_) {}
+          }
+        } catch (_) {}
+      }
+    }
+    walk(root || document, d0);
+    return out;
   };
 
   /** 设置 input 的值并触发框架能感知到的事件。 */
@@ -240,7 +321,9 @@
   CXH.visible = function visible(el) {
     if (!el) return false;
     if (!el.getClientRects || el.getClientRects().length === 0) return false;
-    const st = getComputedStyle(el);
+    let win = window;
+    try { win = (el.ownerDocument && el.ownerDocument.defaultView) || window; } catch (_) {}
+    const st = win.getComputedStyle(el);
     return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
   };
 

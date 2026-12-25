@@ -2,76 +2,169 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="color-scheme" content="dark">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #0b1120;
+    --panel: #131c30;
+    --panel-2: #18233d;
+    --line: rgba(128, 160, 255, .15);
+    --line-strong: rgba(128, 160, 255, .28);
+    --fg: #e8eefc;
+    --fg-2: #cfdcf4;
+    --dim: #8fa3c4;
+    --faint: #64748b;
+    --accent: #3b82f6;
+    --accent-2: #2563eb;
+    --ok: #22c55e;
+  }
+  html, body { width: 320px; }
   body {
-    width: 292px; background: #0e1524; color: #e6edfb;
-    font: 13px/1.6 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
-    padding: 14px;
+    background:
+      radial-gradient(120% 55% at 50% -10%, rgba(59, 130, 246, .20), transparent 60%),
+      var(--bg);
+    color: var(--fg);
+    font: 13px/1.55 "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+    padding: 14px 14px 12px;
+    -webkit-font-smoothing: antialiased;
   }
-  h1 { font-size: 14px; display: flex; align-items: center; gap: 7px; margin-bottom: 3px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; }
-  .dot.on { background: #22c55e; }
-  .sub { color: #93a7c9; font-size: 11.5px; margin-bottom: 12px; }
-  .card { background: #16203a; border: 1px solid rgba(120,160,255,.16); border-radius: 11px; padding: 11px; margin-bottom: 10px; }
-  .toggles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 8px; }
-  label.tg { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; color: #c9d6ee; }
-  label.tg input { appearance: none; width: 26px; height: 15px; border-radius: 999px; background: #3a4763; position: relative; cursor: pointer; flex: none; transition: background .15s; }
-  label.tg input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: #fff; transition: transform .15s; }
-  label.tg input:checked { background: #2563eb; }
-  label.tg input:checked::after { transform: translateX(11px); }
-  label.tg.danger input:checked { background: #dc2626; }
-  label.tg.danger { color: #f0a8a8; }
-  .row { display: flex; gap: 8px; }
+
+  /* ---------- 头部 ---------- */
+  .head { display: flex; align-items: center; gap: 10px; margin-bottom: 13px; }
+  .logo {
+    width: 36px; height: 36px; border-radius: 10px; flex: none;
+    display: grid; place-items: center;
+    background: linear-gradient(140deg, #3b82f6, #1d4ed8);
+    box-shadow: 0 6px 16px rgba(37, 99, 235, .32), inset 0 1px 0 rgba(255, 255, 255, .18);
+  }
+  .logo img { width: 24px; height: 24px; display: block; }
+  .head .meta { flex: 1; min-width: 0; }
+  .title {
+    display: flex; align-items: center; gap: 6px;
+    font-size: 14.5px; font-weight: 700; letter-spacing: .2px; white-space: nowrap;
+  }
+  .ver {
+    font-size: 10px; font-weight: 500; color: var(--dim);
+    background: rgba(255, 255, 255, .07); border-radius: 999px; padding: 1px 7px; line-height: 1.5;
+  }
+  .status { display: flex; align-items: center; gap: 6px; margin-top: 1px; min-width: 0; }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none;
+    box-shadow: 0 0 0 3px rgba(100, 116, 139, .16);
+    transition: background .15s, box-shadow .15s;
+  }
+  .dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(34, 197, 94, .18); }
+  #sub { font-size: 11.5px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ---------- 开关 ---------- */
+  .switches { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-bottom: 9px; }
+  label.tile {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 10px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 11px; cursor: pointer; font-size: 12.5px; color: var(--fg-2);
+    user-select: none; transition: background .15s, border-color .15s;
+  }
+  label.tile:hover { background: var(--panel-2); border-color: var(--line-strong); }
+  label.tile input {
+    appearance: none; -webkit-appearance: none; width: 30px; height: 17px; border-radius: 999px;
+    background: #33415c; position: relative; cursor: pointer; flex: none;
+    transition: background .18s; outline: none;
+  }
+  label.tile input::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px;
+    border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .35);
+    transition: transform .18s;
+  }
+  label.tile input:checked { background: var(--accent); }
+  label.tile input:checked::after { transform: translateX(13px); }
+  label.tile input:focus-visible { box-shadow: 0 0 0 3px rgba(59, 130, 246, .35); }
+
+  /* ---------- 操作 ---------- */
+  .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-bottom: 7px; }
   .btn {
-    flex: 1; background: #2563eb; color: #fff; border: 0; border-radius: 8px;
-    padding: 8px; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    border: 0; border-radius: 10px; padding: 9px 10px; font: inherit; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap;
+    transition: background .15s, transform .06s, box-shadow .15s, border-color .15s;
   }
-  .btn:hover { background: #1d4ed8; }
-  .btn.ghost { background: rgba(255,255,255,.08); color: #e6edfb; }
-  .btn.ghost:hover { background: rgba(255,255,255,.16); }
-  .stats { display: flex; justify-content: space-around; text-align: center; }
-  .stats div b { display: block; font-size: 17px; }
-  .stats div span { color: #93a7c9; font-size: 10.5px; }
-  .note { font-size: 11.5px; color: #93a7c9; margin-top: 10px; line-height: 1.55; }
-  .note b { color: #fbbf24; }
-  a { color: #60a5fa; }
+  .btn:active { transform: scale(.985); }
+  .btn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(59, 130, 246, .4); }
+  .btn.primary {
+    background: linear-gradient(180deg, #3b82f6, #2563eb); color: #fff;
+    box-shadow: 0 6px 14px rgba(37, 99, 235, .28), inset 0 1px 0 rgba(255, 255, 255, .18);
+  }
+  .btn.primary:hover { background: linear-gradient(180deg, #4b8df8, #1d4ed8); }
+  .btn.soft { background: var(--panel); border: 1px solid var(--line); color: var(--fg-2); font-weight: 500; }
+  .btn.soft:hover { background: var(--panel-2); border-color: var(--line-strong); }
+
+  /* ---------- 统计 ---------- */
+  .stats { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 7px; margin-bottom: 9px; }
+  .stat {
+    background: rgba(19, 28, 48, .72); border: 1px solid rgba(128, 160, 255, .10);
+    border-radius: 11px; padding: 8px 4px 7px; text-align: center;
+  }
+  .stat b { display: block; font-size: 17px; line-height: 1.25; font-variant-numeric: tabular-nums; color: #f1f6ff; }
+  .stat span { display: block; font-size: 10px; color: var(--faint); letter-spacing: .2px; }
+
+  /* ---------- 提示 ---------- */
+  #note {
+    font-size: 11.5px; line-height: 1.6; color: var(--dim);
+    background: rgba(59, 130, 246, .08); border: 1px solid rgba(59, 130, 246, .18);
+    border-radius: 10px; padding: 8px 10px;
+  }
+  #note:empty { display: none; }
+  #note b { color: #fcd34d; font-weight: 600; }
+  #note code {
+    font-family: Consolas, "Cascadia Mono", monospace; font-size: 11px; color: #bfdbfe;
+    background: rgba(255, 255, 255, .07); border-radius: 4px; padding: 0 4px;
+  }
+  .foot {
+    margin-top: 9px; padding-top: 8px; border-top: 1px solid rgba(128, 160, 255, .08);
+    font-size: 10.5px; color: #5b6b86; display: flex; justify-content: space-between; align-items: center;
+  }
 </style>
 </head>
 <body>
-  <h1><span class="dot" id="dot"></span>学习通课程助手</h1>
-  <div class="sub" id="sub">正在检查当前页面…</div>
-
-  <div class="card">
-    <div class="toggles">
-      <label class="tg"><input type="checkbox" id="v-autoPlay"><span>自动播放</span></label>
-      <label class="tg"><input type="checkbox" id="v-keepPlaying"><span>防暂停</span></label>
-      <label class="tg"><input type="checkbox" id="v-autoNext"><span>自动下一节</span></label>
-      <label class="tg"><input type="checkbox" id="q-autoFill"><span>自动答题</span></label>
+  <div class="head">
+    <span class="logo"><img src="icons/icon48.png" alt=""></span>
+    <div class="meta">
+      <div class="title">网课助手 <span class="ver" id="ver">v1.3.5</span></div>
+      <div class="status"><span class="dot" id="dot"></span><span id="sub">正在检查当前页面…</span></div>
     </div>
   </div>
 
-  <div class="card">
-    <div class="row" style="margin-bottom:8px">
-      <button class="btn" id="btn-run">▶ 开始</button>
-      <button class="btn ghost" id="btn-quiz">📝 答本页</button>
-    </div>
-    <div class="row">
-      <button class="btn ghost" id="btn-options">⚙ 设置</button>
-      <button class="btn ghost" id="btn-reload">↻ 刷新页面</button>
-    </div>
+  <div class="switches">
+    <label class="tile"><span>自动播放</span><input type="checkbox" id="v-autoPlay"></label>
+    <label class="tile"><span>防暂停</span><input type="checkbox" id="v-keepPlaying"></label>
+    <label class="tile"><span>自动下一节</span><input type="checkbox" id="v-autoNext"></label>
+    <label class="tile"><span>自动答题</span><input type="checkbox" id="q-autoFill"></label>
   </div>
 
-  <div class="card">
-    <div class="stats">
-      <div><b id="s-total">0</b><span>题库</span></div>
-      <div><b id="s-ai">0</b><span>AI 写入</span></div>
-      <div><b id="s-conflict">0</b><span>冲突</span></div>
-    </div>
+  <div class="actions">
+    <button class="btn primary" id="btn-run">▶ 开始</button>
+    <button class="btn soft" id="btn-quiz">📝 答本页</button>
+  </div>
+  <div class="actions">
+    <button class="btn soft" id="btn-options">⚙ 设置</button>
+    <button class="btn soft" id="btn-reload">↻ 刷新页面</button>
   </div>
 
-  <div class="note" id="note"></div>
+  <div class="stats">
+    <div class="stat"><b id="s-total">0</b><span>题库</span></div>
+    <div class="stat"><b id="s-ai">0</b><span>AI 写入</span></div>
+    <div class="stat"><b id="s-conflict">0</b><span>冲突</span></div>
+  </div>
 
-<script src="src/popup.js"></script>
+  <div id="note"></div>
+
+  <div class="foot"><span>本地运行 · 数据只存在本机浏览器</span><span>学习通 / 知到</span></div>
+
+  <script>
+    try {
+      var m = (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getManifest) ? chrome.runtime.getManifest() : null;
+      if (m && m.version) document.getElementById('ver').textContent = 'v' + m.version;
+    } catch (e) {}
+  </script>
+  <script src="src/popup.js"></script>
 </body>
 </html>

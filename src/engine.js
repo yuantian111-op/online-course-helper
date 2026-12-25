@@ -90,6 +90,17 @@
       for (let i = 0; i < questions.length; i++) if (!questions[i].unsupported) need.push(i);
     }
 
+    // 把「为什么剩下的题没答案」说清楚。原来只有一句「AI 未启用，剩余 N 题需要你手动作答」，
+    // 用户看到的是「插件没干活」，实际上很可能是题干加密、题库根本对不上。
+    if (need.length) {
+      const enc = questions.filter((q) => q && q.encrypted).length;
+      if (enc) {
+        const st = (CXH.quiz && CXH.quiz.fontState) ? CXH.quiz.fontState() : null;
+        log('⚠ 本页有 ' + enc + ' 道题的题干是字体加密的' +
+          (st && st.ok ? '（已还原 ' + st.mapped + ' 个字）' : '（没能还原：' + ((st && st.detail) || '未知') + '）'));
+      }
+    }
+
     if (!need.length) return results;
 
     /* ---------- 2. AI ---------- */
@@ -97,6 +108,38 @@
       log('答案来源没勾 AI，剩余 ' + need.length + ' 题未作答');
       return results;
     }
+
+    /* ---------- 2.0 加密题先走视觉 ----------
+     * 题干被字体加密时，喂给文本模型的是一串乱码 —— 问了也只会得到瞎猜的答案，
+     * 而且还会被写进题库污染数据。这类题直接截图交给视觉模型看。 */
+    if (aiReady() && visionReady()) {
+      const enc = need.filter(function (i) {
+        const q = questions[i];
+        return q && (q.encrypted || (q.rawStem && q.rawStem !== q.stem));
+      });
+      if (enc.length) {
+        log('有 ' + enc.length + ' 道题的题干读不干净，改用截图让模型直接看');
+        try {
+          const sub = enc.map(function (i) { return questions[i]; });
+          const got = await acquireByVision(sub, Object.assign({}, o, { log, status }));
+          let hit = 0;
+          enc.forEach(function (qi, k) {
+            if (got[k]) { results[qi] = got[k]; hit++; }
+          });
+          if (hit) {
+            log('视觉作答拿到 ' + hit + '/' + enc.length + ' 题答案');
+            for (let i = need.length - 1; i >= 0; i--) {
+              if (results[need[i]]) need.splice(i, 1);
+            }
+          }
+        } catch (e) {
+          log('视觉作答出错：' + e.message);
+        }
+      }
+    }
+
+    if (!need.length) return results;
+
     if (!aiReady()) {
       log('AI 未启用，剩余 ' + need.length + ' 题需要你手动作答');
       return results;
@@ -145,8 +188,124 @@
     return results;
   }
 
+  /* ------------------------------------------------------------------ *
+   * 视觉取答案：截图 → 让模型直接看
+   *
+   * 什么时候用：
+   *   - 题干被字体加密（DOM 里是乱码，纯文本 AI 拿到的也是乱码，问了也是瞎猜）
+   *   - 或者答题页整体读不出文字（框架渲染、canvas 渲染、iframe 套壳）
+   *
+   * 为什么它比文本 AI 更可信：模型看到的是**屏幕上真实的像素**，
+   * 和考生看到的是同一个画面。字体怎么加密都影响不到它。
+   * ------------------------------------------------------------------ */
+  function visionCfg() {
+    const a = (CXH.config && CXH.config.ai) || CXH.S.DEFAULTS.ai;
+    return a;
+  }
+
+  function visionReady() {
+    const a = visionCfg();
+    return !!(a.enabled && a.apiKey && a.vision !== false && CXH.vision);
+  }
+
   /**
-   * 把一个答案写回本地题库。
+   * @param {Array} questions  带 root 元素的题目
+   * @param {Object} [opts]    { log, status, context, batch, onProgress }
+   * @returns {Promise<Array>} 与 questions 等长的 [{answer, source:'vision'}|null]
+   */
+  async function acquireByVision(questions, opts) {
+    const o = opts || {};
+    const log = o.log || CXH.log;
+    const status = o.status || CXH.status || function () {};
+    const results = questions.map(function () { return null; });
+    if (!questions.length) return results;
+    if (!visionReady()) {
+      log('视觉作答没启用（设置里「AI 答题」和「看图答题」都要打开，并且填了 Key）');
+      return results;
+    }
+
+    const maxEdge = (visionCfg().visionMaxEdge) || 1280;
+    const batchSize = Math.max(1, Math.min(12, (o.batch || visionCfg().visionBatch || 6)));
+
+    status('正在生成题目图', 'busy');
+    // 走带降级的入口：截图 → SVG 渲染 → 文字重绘。
+    // 文字重绘那一层不需要任何权限，所以"加密题干"这类场景必然能出图。
+    const shots = CXH.vision.shootQuestionsWithFallback
+      ? await CXH.vision.shootQuestionsWithFallback(questions, { maxEdge })
+      : await CXH.vision.shootQuestions(questions, { maxEdge });
+    const pairs = [];
+    let missed = 0;
+    const errs = [];
+    for (const s of shots) {
+      if (s.img && s.img.dataUrl) pairs.push({ q: questions[s.index], shot: s.img });
+      else { missed++; if (s.error) errs.push(s.error); }
+    }
+    const hows = {};
+    for (const p of pairs) { const h = (p.shot && p.shot.how) || '?'; hows[h] = (hows[h] || 0) + 1; }
+    const howTxt = Object.keys(hows).map(function (k) {
+      return ({ crop: '截屏裁剪', fullscreen: '整屏', svg: 'DOM 渲染', text: '按字体重绘' }[k] || k) + ' ' + hows[k];
+    }).join('、');
+    log('题目图生成完成：' + pairs.length + '/' + questions.length + ' 道' +
+      (howTxt ? '（' + howTxt + '）' : '') +
+      (missed ? '，' + missed + ' 道没出图，这些题仍按纯文本处理' : ''));
+    if (errs.length) {
+      // 截图失败的原因必须说出来：权限没给、窗口最小化、chrome:// 页面……
+      // 把原因吞掉的话，用户只会看到"视觉没生效"，排查要猜半天。
+      log('截图失败原因：' + Array.from(new Set(errs)).slice(0, 3).join(' / '));
+    }
+    if (!pairs.length) return results;
+
+    const batches = [];
+    for (let i = 0; i < pairs.length; i += batchSize) batches.push(pairs.slice(i, i + batchSize));
+
+    let usage = null;
+    for (let b = 0; b < batches.length; b++) {
+      const chunk = batches[b];
+      status('AI 看图作答 ' + (b + 1) + '/' + batches.length, 'busy');
+      const payload = chunk.map(function (p) {
+        return {
+          id: String(p.q.id),
+          type: p.q.type === 'unknown' ? 'single' : p.q.type,
+          image: p.shot.dataUrl,
+          w: p.shot.w,
+          h: p.shot.h,
+        };
+      });
+      try {
+        const res = await CXH.send('CXH_AI_VISION_ANSWER', {
+          questions: payload,
+          context: Object.assign(
+            { course: String(document.title || '').slice(0, 60) },
+            o.context || {}
+          ),
+        });
+        const answers = res.answers || {};
+        let got = 0;
+        for (const p of chunk) {
+          const a = answers[String(p.q.id)];
+          if (a != null && a !== '') {
+            const idx = questions.indexOf(p.q);
+            if (idx >= 0) results[idx] = { answer: a, source: 'vision' };
+            got++;
+          }
+        }
+        log('视觉模型返回 ' + got + '/' + chunk.length + ' 题答案（' + res.model + '）');
+        if (res.usage) {
+          usage = usage || { prompt: 0, completion: 0, image: 0 };
+          usage.prompt += res.usage.prompt_tokens || 0;
+          usage.completion += res.usage.completion_tokens || 0;
+        }
+      } catch (e) {
+        log('视觉作答失败（第 ' + (b + 1) + ' 批）：' + e.message);
+        status('视觉作答失败', 'err');
+      }
+    }
+    if (usage) log('视觉请求消耗 ' + usage.prompt + ' 输入 / ' + usage.completion + ' 输出 token');
+    return results;
+  }
+
+  /**
+   * 把答案写回本地题库。
    * @param {object} q       题目对象（至少要 stem）
    * @param {string} answer  答案
    * @param {object} meta    { type, options, source }
@@ -171,11 +330,15 @@
         if (texts.length) store = texts.join('|||');
       }
     } catch (_) {}
+    // 视觉答案的题干是**加密乱码**，写进题库的 key 是乱码、下次照样查不到，
+    // 反而把一条垃圾数据留在库里。所以视觉来源不入库，只留日志。
+    const srcTag = (meta && meta.source) || 'ai';
+    if (srcTag === 'vision') return;
     try {
       await CXH.bankPut(q.stem, store, {
         type,
         options: opts,
-        source: (meta && meta.source) || 'ai',
+        source: srcTag,
       });
     } catch (_) { /* 写库失败不影响主流程 */ }
   }
@@ -198,6 +361,9 @@
 
   CXH.engine = {
     acquireAnswers,
+    acquireByVision,
+    visionReady,
+    visionCfg,
     learnBack,
     previewRows,
     toAiQuestion,

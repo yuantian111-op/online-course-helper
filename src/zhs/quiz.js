@@ -284,10 +284,14 @@
         if (!val) { ok = false; continue; }
         const t = q.blanks[i];
         try {
-          t.value = val;
-          // 直接赋值不会触发框架的 input 事件，补一下
-          t.dispatchEvent(new Event('input', { bubbles: true }));
-          t.dispatchEvent(new Event('change', { bubbles: true }));
+          // 走原生 value setter + 完整事件序列：Vue/React 包装过的 textarea
+          // 直接 t.value= 可能被框架的 v-model 忽略，日志说填了提交却是空。
+          if (CXH.setInputValue) CXH.setInputValue(t, val);
+          else {
+            t.value = val;
+            t.dispatchEvent(new Event('input', { bubbles: true }));
+            t.dispatchEvent(new Event('change', { bubbles: true }));
+          }
         } catch (_) {}
         await CXH.sleep(120);
         if (String(t.value || '').trim() !== val.trim()) ok = false;
@@ -385,14 +389,14 @@
       // 知到的新标签页会先显示「正在加载中」，题目晚几秒才渲染 —— 抽到 0 道就收工
       // 等于页面上什么都不发生（这是「识别不到题目」的主因）。
       if (!questions.length) {
-        for (let i = 0; i < 8 && !questions.length; i++) {
-          CXH.log('还没识别到题目，1.5 秒后重试（' + (i + 1) + '/8）');
+        for (let i = 0; i < 20 && !questions.length; i++) {
+          CXH.log('还没识别到题目，1.5 秒后重试（' + (i + 1) + '/20）');
           await CXH.sleep(1500);
           questions = await extractAll();
         }
       }
       if (!questions.length) {
-        CXH.log('等了约 12 秒仍然没识别到题目。点面板「诊断」把结果发我。');
+        CXH.log('等了约 30 秒仍然没识别到题目。点面板「诊断」把结果发我。');
         CXH.status('没识别到题目', 'warn');
         return false;
       }
@@ -407,7 +411,27 @@
         return true;
       }
 
-      const entries = await CXH.engine.acquireAnswers(todo);
+      const entries = await CXH.engine.acquireAnswers(todo, { answerAsText: true });
+
+      // 知到的题库/AI 都答不出来的题 → 截图看。
+      // 知到是「整卷一次只显示一道」，所以截图前必须先翻到那一题，
+      // 否则截到的是上一题的图，模型会答错题（这个坑不踩过根本想不到）。
+      const missing2 = [];
+      for (let i = 0; i < todo.length; i++) if (!entries[i]) missing2.push(i);
+      if (missing2.length && CXH.engine.visionReady()) {
+        let got2 = 0;
+        for (const qi of missing2) {
+          const q2 = todo[qi];
+          try {
+            if (questions.length > 1 && q2.root) await ensureVisible(questions.map((x) => x.root), q2.index);
+            const r2 = await CXH.engine.acquireByVision([q2], { batch: 1 });
+            if (r2 && r2[0]) { entries[qi] = r2[0]; got2++; }
+          } catch (e2) {
+            CXH.log('第 ' + (q2.index + 1) + ' 题视觉作答失败：' + e2.message);
+          }
+        }
+        if (got2) CXH.log('视觉作答补上 ' + got2 + '/' + missing2.length + ' 题');
+      }
 
       const roots = questions.map((q) => q.root);
       let filled = 0, failed = 0;
@@ -453,7 +477,8 @@
           const res = await submitPaper();
           CXH.log('提交结果：' + JSON.stringify(res));
           CXH.status(res.ok ? '已提交' : '提交未完成', res.ok ? 'run' : 'warn');
-          await CXH.sleep(2500);
+          // 解析块是提交后异步渲染的，等它真正出现再回收
+          for (let k = 0; k < 8 && !hasAnalysis(); k++) await CXH.sleep(1000);
           await harvest();   // 提交后解析块会出现，顺手回收官方答案
         }
       } else {
@@ -521,6 +546,12 @@
    * 对外接口
    * ================================================================== */
   let zhsPollTimer = null;
+  let zhsPollObserver = null;
+
+  function stopZhsPoll() {
+    if (zhsPollTimer) { clearInterval(zhsPollTimer); zhsPollTimer = null; }
+    if (zhsPollObserver) { try { zhsPollObserver.disconnect(); } catch (_) {} zhsPollObserver = null; }
+  }
 
   CXH.zhsQuiz = {
     start() {
@@ -534,26 +565,38 @@
       if (isQuizPage()) { setTimeout(() => run(), 2500); return; }
 
       // 页面可能还在「正在加载中」—— 持续探测，别试一次就放弃
-      if (zhsPollTimer) return;
+      if (zhsPollTimer || zhsPollObserver) return;
       let tries = 0;
-      zhsPollTimer = setInterval(() => {
-        tries++;
+      const startedAt = Date.now();
+      const check = () => {
         if (isQuizPage()) {
-          clearInterval(zhsPollTimer); zhsPollTimer = null;
-          CXH.log('题目已加载出来（第 ' + tries + ' 次探测），开始作答');
+          stopZhsPoll();
+          CXH.log('题目已加载出来（第 ' + Math.max(1, tries) + ' 次探测），开始作答');
           setTimeout(() => run(), 1200);
-          return;
+          return true;
         }
         if (hasAnalysis()) {
-          clearInterval(zhsPollTimer); zhsPollTimer = null;
+          stopZhsPoll();
           harvest();
-          return;
+          return true;
         }
-        if (tries >= 20) {
-          clearInterval(zhsPollTimer); zhsPollTimer = null;
-          CXH.log('等了约 30 秒，这个页面上仍然没有题目。点面板「诊断」把结果发我。');
+        return false;
+      };
+      zhsPollTimer = setInterval(() => {
+        tries++;
+        if (check()) return;
+        if (tries === 20) {
+          CXH.log('已经等了约 30 秒，题目还没加载出来，继续等（最多 5 分钟）…');
+        }
+        if (Date.now() - startedAt >= 300000) {
+          stopZhsPoll();
+          CXH.log('等了约 5 分钟，这个页面上仍然没有题目。点面板「诊断」把结果发我。');
         }
       }, 1500);
+      try {
+        zhsPollObserver = new MutationObserver(() => { if (zhsPollTimer || zhsPollObserver) check(); });
+        zhsPollObserver.observe(document.documentElement || document.body, { childList: true, subtree: true });
+      } catch (_) { zhsPollObserver = null; }
     },
     run,
     harvest,

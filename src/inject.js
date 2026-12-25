@@ -35,6 +35,10 @@
     blockedPlugins: [],      // 被拆掉的限制插件
     hookWhy: null,           // 挂钩失败时的现场（诊断报告用）
     patchedEvents: [],       // 记录我们拦过哪些事件，便于诊断
+    rateStrategy: '',        // 最近一次设速走的路径：native-api / native-menu / direct-lock / unavailable
+    rateActual: 1,           // 最近一次设速后页面真实 playbackRate
+    rateRejects: 0,          // 页面把倍速打回去的次数（诊断用）
+    rateLastReason: '',
   };
 
   const log = (...a) => {
@@ -113,13 +117,33 @@
    * 覆盖的是"切到别的标签/最小化后平台主动 pause"这一类；
    * 如果平台弹了验证/弹题层，也不拦（那是让你处理它，不是脚本该抢的）。
    * ------------------------------------------------------------------ */
+  /**
+   * pause() 兜底拦截器。
+   *
+   * ⚠ 全文件**只能装一次**。
+   * 1.2.7 里 installPauseGuard 和 applyKillPause 各装了一层，
+   * 第二层把第一层包在里面，于是「页面在后台时拦住平台自己的 pause」这条路
+   * 永远走不到 —— 表现就是「切窗口回来视频还是停着的」。
+   * 现在合并成一个拦截器，两个开关（antiBlur 的后台保护、killPause）都在里面判。
+   */
   let pauseGuardInstalled = false;
+  let pauseGuardOrig = null;
+
   function installPauseGuard() {
     if (pauseGuardInstalled) return;
     try {
-      const origPause = HTMLMediaElement.prototype.pause;
+      pauseGuardOrig = HTMLMediaElement.prototype.pause;
+      const orig = pauseGuardOrig;
       HTMLMediaElement.prototype.pause = function () {
         try {
+          // ① 用户显式打开了「把 pause 变成空操作」
+          if (state.killPause) {
+            state.pauseBlocked++;
+            return;
+          }
+          // ② 页面在后台时，平台自己发起的 pause 一律拦下。
+          //    只在 document.hidden 时生效：可见状态下的暂停（用户点暂停、
+          //    到时间限制、弹题）全部放行，不伪造可见性、不拦事件。
           if (state.antiBlur && document.hidden && !this.ended && this.readyState > 0) {
             const layer = document.querySelector('.ans-videoquiz, .configIframe, #videoquiz-submit');
             if (!layer || !layer.getClientRects || layer.getClientRects().length === 0) {
@@ -128,7 +152,7 @@
             }
           }
         } catch (_) {}
-        return origPause.apply(this, arguments);
+        return orig.apply(this, arguments);
       };
       pauseGuardInstalled = true;
     } catch (_) {}
@@ -599,30 +623,34 @@
   tryHooks();
 
   installAntiBlur();
-  if (IS_MEDIA_FRAME) installPauseGuard();
+  // 拦截器要在所有帧都装：playerFrame 之外也可能有 <video>（知到就是嵌在课程页里的）。
+  // 具体拦不拦由 state.antiBlur / document.hidden 决定，装了不会误伤。
+  installPauseGuard();
 
   /* ================================================================== *
    * 三、把 pause() 变成空操作（可选，比较霸道）
    * ================================================================== */
-  let origPause = null;
   function applyKillPause(on) {
     try {
-      if (on && !origPause) {
-        origPause = HTMLMediaElement.prototype.pause;
-        HTMLMediaElement.prototype.pause = function () {
-          if (state.killPause) return;
-          return origPause.apply(this, arguments);
-        };
-      }
+      // 只切开关。拦截器本身由 installPauseGuard() 统一装，绝不再包一层。
+      installPauseGuard();
       state.killPause = !!on;
-      // 同时干掉页面直接挂在实例上的 pause
+      // 页面有时把 pause 直接挂在元素自己身上（遮蔽原型上的拦截器）。
+      // 这里包一层转发，但**必须保留原始行为**：
+      // 1.2.7 写的是 `v.pause = function () { if (state.killPause) return; }` ——
+      // 开关一关，这个函数直接返回 undefined，视频永远停不下来，
+      // 连用户自己点暂停都失效。现在明确转发到原型方法。
       if (on) {
-        document.querySelectorAll('video').forEach((v) => {
+        document.querySelectorAll('video, audio').forEach((v) => {
           try {
-            if (!v.__cxhPauseStub) {
-              v.__cxhPauseStub = true;
-              v.pause = function () { if (state.killPause) return; };
-            }
+            if (v.__cxhPauseStub) return;
+            const own = v.pause;
+            if (!own || !Object.prototype.hasOwnProperty.call(v, 'pause')) return;
+            v.__cxhPauseStub = true;
+            v.pause = function () {
+              if (state.killPause) return;
+              return own.apply(this, arguments);
+            };
           } catch (_) {}
         });
       }
@@ -711,7 +739,19 @@
         '&answerContent=' + encodeURIComponent(cand) +
         '&_dc=' + Date.now();
       try {
-        const res = await fetch(url, { credentials: 'include' });
+        let res = null;
+        // 单次校验设置超时并允许一次瞬时重试；旧实现 fetch 没有超时，
+        // 一个挂住的请求会把整个弹题流程拖到上层 30 秒超时，所有候选都来不及试。
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const ctl = new AbortController();
+          const timer = setTimeout(() => { try { ctl.abort(); } catch (_) {} }, 8000);
+          try {
+            res = await fetch(url, { credentials: 'include', signal: ctl.signal });
+          } finally { clearTimeout(timer); }
+          if (res.status < 500) break;
+          if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
+        }
+        if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : '?'));
         const text = await res.text();
         let json = null;
         try { json = JSON.parse(text); } catch (_) {}
@@ -719,7 +759,9 @@
         tried.push({ cand, status: res.status, isRight });
         if (isRight) return { answer: cand, tried };
       } catch (e) {
-        tried.push({ cand, error: String((e && e.message) || e) });
+        // 超时/断网只记一次失败，继续试下一个候选；上层会把 tried 带进日志
+        tried.push({ cand, status: 0, isRight: false, error: String((e && e.message) || e) });
+        await new Promise((r) => setTimeout(r, 120));
       }
     }
     return { answer: null, tried };
@@ -767,6 +809,351 @@
   /* ================================================================== *
    * 五、消息接口
    * ================================================================== */
+  /** 元素是不是真的显示着（学习通 DOM 里常驻一堆 display:none 的遮罩） */
+  function isShown(el) {
+    try {
+      if (!el) return false;
+      if (el.getClientRects && el.getClientRects().length === 0) return false;
+      const st = getComputedStyle(el);
+      return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+    } catch (_) { return false; }
+  }
+
+  /* ================================================================== *
+   * 四·五、倍速：优先走 Video.js 自己的 API / 原生菜单
+   *
+   * 直接写 video.playbackRate 只改了 <video> 的媒体属性，Video.js 播放器
+   * 内部记录的 lastPlaybackRate / 菜单状态仍是旧值。学习通的 ratechange
+   * 处理器发现「不是通过我改的」就会把倍速打回 1x 并暂停视频。
+   * 社区实证（uxuescript、chaoxing-ai-assistant、油猴中文网）：
+   *   1. 首选 player.playbackRate(rate) 这个官方 setter，其次点原生倍速菜单项；
+   *   2. 倍速档位必须以播放器实际配置/菜单为准，档位不开放时不硬改；
+   *   3. 没有 Video.js 的裸 <video> 才回退到元素级锁定（先原生赋值再
+   *      Object.defineProperty 阻止外部改回）。
+   * ================================================================== */
+  const nativeRateDesc = (() => {
+    try { return Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate'); } catch (_) { return null; }
+  })();
+  const rateLocks = new WeakMap();
+
+  function mainSleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+  function nearRate(a, b) { return Math.abs((Number(a) || 0) - (Number(b) || 0)) <= 0.02; }
+
+  function normalizeRateList(list) {
+    if (!Array.isArray(list)) return null;
+    const out = [];
+    for (const r of list) {
+      const n = Number(r);
+      if (!Number.isFinite(n) || n <= 0 || n > 16) return null;
+      if (out.indexOf(n) < 0) out.push(n);
+    }
+    return out.sort((a, b) => a - b);
+  }
+
+  function mediaCandidates() {
+    const out = [];
+    try {
+      document.querySelectorAll('video, audio').forEach((el) => {
+        let score = 0;
+        try { if (el.id === 'video_html5_api') score += 8; } catch (_) {}
+        try { if (isShown(el)) score += 4; } catch (_) {}
+        try { if (el.currentSrc || (el.getAttribute && el.getAttribute('src')) || (el.querySelector && el.querySelector('source[src]'))) score += 2; } catch (_) {}
+        try { if (el.readyState > 0) score += 1; } catch (_) {}
+        out.push({ el, score });
+      });
+    } catch (_) {}
+    out.sort((a, b) => b.score - a.score);
+    return out.map((x) => x.el);
+  }
+
+  function listVideojsPlayers() {
+    const out = [];
+    try {
+      const vjs = window.videojs;
+      if (vjs && typeof vjs.getPlayers === 'function') {
+        const map = vjs.getPlayers() || {};
+        for (const k of Object.keys(map)) {
+          const p = map[k];
+          if (p && out.indexOf(p) < 0) out.push(p);
+        }
+      }
+    } catch (_) {}
+    try {
+      document.querySelectorAll('.video-js').forEach((root) => {
+        try {
+          if (root.player && out.indexOf(root.player) < 0) out.push(root.player);
+        } catch (_) {}
+      });
+    } catch (_) {}
+    return out;
+  }
+
+  function findPlayerForVideo(video) {
+    if (!video) return null;
+    let root = null;
+    try { root = video.closest && video.closest('.video-js'); } catch (_) {}
+    const players = listVideojsPlayers();
+    for (const p of players) {
+      try {
+        if (typeof p.isDisposed === 'function' && p.isDisposed()) continue;
+        let el = null;
+        try { el = typeof p.el === 'function' ? p.el() : p.el_; } catch (_) {}
+        if (root && el && el.contains && el.contains(video)) return p;
+        try { if (p.tech_ && p.tech_.el_ === video) return p; } catch (_) {}
+        if (!root && el && el.querySelector) {
+          const vs = el.querySelectorAll('video, audio');
+          if (vs.length === 1 && vs[0] === video) return p;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /** 读播放器原生倍速菜单：现场 7.2.2 的 DOM 结构是 .vjs-menu-content[role=menu] > .vjs-menu-item[role=menuitemradio] */
+  function readRateMenu(video) {
+    const result = { rates: [], items: [] };
+    try {
+      const root = (video && video.closest && video.closest('.video-js')) || document;
+      let nodes = [];
+      try { nodes = Array.from(root.querySelectorAll('.vjs-playback-rate .vjs-menu-content[role="menu"] > .vjs-menu-item[role="menuitemradio"]')); } catch (_) {}
+      if (!nodes.length) {
+        try {
+          nodes = Array.from(root.querySelectorAll('.vjs-menu-content[role="menu"] > .vjs-menu-item[role="menuitemradio"]'))
+            .filter((n) => {
+              const labels = n.querySelectorAll('.vjs-menu-item-text');
+              return labels.length === 1 && /^\s*\d+(?:\.\d+)?\s*[x×倍]?\s*$/i.test(labels[0].textContent || '');
+            });
+        } catch (_) {}
+      }
+      const seen = [];
+      for (const node of nodes) {
+        try {
+          if (node.closest && node.closest('.vjs-disabled,[disabled],[aria-disabled="true"]')) continue;
+          const labels = node.querySelectorAll('.vjs-menu-item-text');
+          if (labels.length !== 1) continue;
+          const m = String(labels[0].textContent || '').trim().match(/^(\d+(?:\.\d+)?)\s*[x×倍]?$/i);
+          if (!m) continue;
+          const rate = Number.parseFloat(m[1]);
+          if (!Number.isFinite(rate) || rate <= 0 || seen.indexOf(rate) >= 0) continue;
+          seen.push(rate);
+          result.rates.push(rate);
+          result.items.push({ rate, node });
+        } catch (_) {}
+      }
+      result.rates.sort((a, b) => a - b);
+      result.items.sort((a, b) => a.rate - b.rate);
+    } catch (_) {}
+    return result;
+  }
+
+  function rateInfoForPlayer(player, video) {
+    const out = { status: 'unknown', rates: [], evidence: 'unknown' };
+    let configured;
+    let hasConfigured = false;
+    try {
+      const opts = typeof player.options === 'function' ? player.options() : player.options_;
+      if (opts && Object.prototype.hasOwnProperty.call(opts, 'playbackRates')) {
+        configured = opts.playbackRates;
+        hasConfigured = true;
+      }
+    } catch (_) {}
+    if (!hasConfigured) {
+      try {
+        if (player.options_ && Object.prototype.hasOwnProperty.call(player.options_, 'playbackRates')) {
+          configured = player.options_.playbackRates;
+          hasConfigured = true;
+        }
+      } catch (_) {}
+    }
+    if (configured === false) return { status: 'disabled', rates: [], evidence: 'native-disabled' };
+
+    const menu = readRateMenu(video);
+    const sets = [];
+    let sawEmpty = false;
+    if (hasConfigured) {
+      const cr = normalizeRateList(configured);
+      if (cr && cr.length) sets.push({ source: 'options', rates: cr });
+      else if (cr && !cr.length) sawEmpty = true;
+      else if (configured != null) return { status: 'unknown', rates: [], evidence: 'options-invalid' };
+    }
+    try {
+      if (typeof player.playbackRates === 'function') {
+        const rr = normalizeRateList(player.playbackRates());
+        if (rr && rr.length) sets.push({ source: 'playbackRates()', rates: rr });
+        else if (rr && !rr.length) sawEmpty = true;
+      }
+    } catch (_) {}
+    if (menu.rates.length) sets.push({ source: 'dom-menu', rates: menu.rates });
+
+    if (!sets.length) {
+      return { status: sawEmpty && !menu.rates.length ? 'disabled' : 'unknown', rates: [], evidence: sawEmpty ? 'empty-rate-list' : 'no-rate-info' };
+    }
+    const first = sets[0].rates;
+    for (let i = 1; i < sets.length; i++) {
+      if (sets[i].rates.length !== first.length || sets[i].rates.some((r, k) => r !== first[k])) {
+        return { status: 'unknown', rates: [], evidence: 'rate-sources-conflict:' + sets.map((s) => s.source).join('/') };
+      }
+    }
+    // 只有播放器自己报告的档位、且它不是刚创建的空壳时才认为可用
+    if (!listVideojsPlayers().includes(player)) return { status: 'unknown', rates: [], evidence: 'player-not-bound' };
+    return { status: 'allowed', rates: first, evidence: sets.map((s) => s.source).join('+') };
+  }
+
+  function pickNativeRate(requested, rates) {
+    if (!Array.isArray(rates) || !rates.length) return null;
+    let best = rates[0];
+    for (const r of rates) if (r <= requested + 1e-9) best = r;
+    return best;
+  }
+
+  function nativeSetRate(video, target) {
+    try {
+      if (nativeRateDesc && nativeRateDesc.set) nativeRateDesc.set.call(video, target);
+      else video.playbackRate = target;
+    } catch (_) {
+      try { video.playbackRate = target; } catch (_) {}
+    }
+  }
+
+  function unlockDirectRate(video) {
+    if (!video || !rateLocks.has(video)) return;
+    rateLocks.delete(video);
+    try { delete video.playbackRate; } catch (_) {}
+  }
+
+  /**
+   * 裸 <video>（没有 Video.js 实例）的兜底：先写原生 setter，再在元素自身
+   * 定义访问器，让页面后续对 playbackRate 的赋值无法把它改回去。
+   * getter 仍读原生实际值，不谎报成功。
+   */
+  function directLockRate(video, requested) {
+    unlockDirectRate(video);
+    nativeSetRate(video, requested);
+    let actual = Number(video.playbackRate) || 1;
+    if (!nearRate(actual, requested)) {
+      try { video.playbackRate = requested; } catch (_) {}
+      actual = Number(video.playbackRate) || 1;
+    }
+    if (!nearRate(actual, requested)) {
+      return { ok: false, changed: false, actual, strategy: 'direct', reason: 'direct-rate-not-applied' };
+    }
+    if (requested > 1) {
+      try {
+        const lock = { target: requested };
+        Object.defineProperty(video, 'playbackRate', {
+          configurable: true,
+          enumerable: true,
+          get() {
+            try { return nativeRateDesc && nativeRateDesc.get ? nativeRateDesc.get.call(video) : lock.target; }
+            catch (_) { return lock.target; }
+          },
+          set(val) {
+            const n = Number(val);
+            if (!Number.isFinite(n) || n <= 0) return;
+            // 只放行与我们目标一致的值；页面想改回 1x/其他值一律忽略
+            if (!nearRate(n, lock.target)) return;
+            nativeSetRate(video, n);
+          },
+        });
+        rateLocks.set(video, lock);
+        return { ok: true, changed: true, actual: Number(video.playbackRate) || requested, strategy: 'direct-lock' };
+      } catch (_) {}
+    }
+    return { ok: true, changed: true, actual: Number(video.playbackRate) || requested, strategy: 'direct' };
+  }
+
+  async function applyNativeRate(video, player, target) {
+    const before = Number(video.playbackRate) || 1;
+    if (nearRate(before, target)) return { ok: true, changed: false, actual: before, strategy: 'native-already' };
+    let strategy = '';
+    let lastReason = '';
+    if (typeof player.playbackRate === 'function') {
+      try {
+        player.playbackRate(target);
+        strategy = 'native-api';
+      } catch (e) { lastReason = String((e && e.message) || e); }
+      await mainSleep(140);
+      let actual = Number(video.playbackRate) || 1;
+      if (nearRate(actual, target)) return { ok: true, changed: true, actual, strategy };
+    }
+    // API 不存在或没生效：点击经过档位核验的原生菜单项
+    const menu = readRateMenu(video);
+    const hit = menu.items.find((it) => it.rate === target);
+    if (hit && hit.node && hit.node.isConnected) {
+      try {
+        hit.node.click();
+        strategy = strategy ? strategy + '+native-menu' : 'native-menu';
+      } catch (e) { lastReason = String((e && e.message) || e); }
+      await mainSleep(160);
+      const actual = Number(video.playbackRate) || 1;
+      if (nearRate(actual, target)) return { ok: true, changed: true, actual, strategy };
+    }
+    // 最后尝试 Video.js tech 的官方 setter（与 player.playbackRate 同一条链路）
+    try {
+      if (player.tech_ && typeof player.tech_.setPlaybackRate === 'function') {
+        player.tech_.setPlaybackRate(target);
+        strategy = strategy ? strategy + '+tech' : 'tech';
+        await mainSleep(140);
+        const actual = Number(video.playbackRate) || 1;
+        if (nearRate(actual, target)) return { ok: true, changed: true, actual, strategy };
+      }
+    } catch (e) { lastReason = String((e && e.message) || e); }
+    return { ok: false, changed: false, actual: Number(video.playbackRate) || 1, strategy: strategy || 'native-rejected', reason: lastReason || 'native-rate-not-retained' };
+  }
+
+  async function applyRateAll(args) {
+    const requested = Number((args && args.rate) || state.forcedRate) || 1;
+    state.forcedRate = requested;
+    // 设置新目标前先允许调整之前锁定过的元素
+    const medias = mediaCandidates();
+    if (!medias.length) {
+      const r = { count: 0, applied: 0, ok: false, requested, rate: requested, effectiveRate: 1, actual: 1, strategy: 'no-media', reason: 'no-media', native: false, rates: [] };
+      state.rateStrategy = r.strategy; state.rateLastReason = r.reason;
+      return r;
+    }
+    let applied = 0;
+    let primary = null;
+    for (const video of medias.slice(0, 3)) {
+      let r;
+      const player = findPlayerForVideo(video);
+      if (player) {
+        const info = rateInfoForPlayer(player, video);
+        if (info.status === 'allowed') {
+          const target = pickNativeRate(requested, info.rates);
+          if (target == null || (requested > 1 && target <= 1)) {
+            const actual = Number(video.playbackRate) || 1;
+            r = { ok: false, changed: false, actual, effectiveRate: actual, strategy: 'native-no-faster-rate', reason: '课程原生倍速档位没有高于 1x 的选项', native: true, rates: info.rates, target: target };
+          } else {
+            const got = await applyNativeRate(video, player, target);
+            r = Object.assign({}, got, { effectiveRate: got.actual, native: true, rates: info.rates, target, evidence: info.evidence });
+            if (got.ok && Math.abs(target - requested) > 0.02) r.clamped = true;
+          }
+        } else {
+          const actual = Number(video.playbackRate) || 1;
+          r = { ok: false, changed: false, actual, effectiveRate: actual, strategy: 'native-' + info.status, reason: info.evidence, native: true, rates: info.rates || [] };
+        }
+      } else {
+        const got = directLockRate(video, requested);
+        r = Object.assign({}, got, { effectiveRate: got.actual, native: false, rates: [] });
+      }
+      if (r.changed) applied++;
+      if (!primary) primary = r;
+      // 只对真实主播放器操作；隐藏预览元素不参与抢速
+      if (primary && primary.native) break;
+    }
+    const ans = {
+      count: medias.length, applied, ok: !!primary.ok, requested, rate: requested,
+      effectiveRate: primary.effectiveRate, actual: primary.actual, strategy: primary.strategy || '',
+      reason: primary.reason || '', native: !!primary.native, rates: primary.rates || [],
+      target: primary.target, clamped: !!primary.clamped, changed: !!primary.changed,
+    };
+    state.rateStrategy = ans.strategy;
+    state.rateActual = ans.actual;
+    state.rateLastReason = ans.reason;
+    if (!ans.ok) state.rateRejects++;
+    return ans;
+  }
+
   const ACTIONS = {
     ping: () => ({ ok: true }),
 
@@ -779,28 +1166,12 @@
 
     state: () => ({ ...state, patched: state.patchedEvents }),
 
-    /** 把当前帧里所有媒体的倍速刷成指定值 */
-    setRate: (args) => {
-      const rate = Number((args && args.rate) || state.forcedRate) || 1;
-      state.forcedRate = rate;
-      let n = 0;
-      let applied = 0;
-      document.querySelectorAll('video, audio').forEach((v) => {
-        try {
-          // ⚠ 这里曾经用 Object.defineProperty 在元素上盖一个只读的 playbackRate
-          // 来"锁速"。那是个大坑：defineProperty 只覆盖了 JS 侧的属性访问，
-          // **底层媒体的播放速率根本没变** —— 读出来是 2，实际还在 1 倍速播。
-          // 真机诊断报告就是靠这个抓出来的（倍速=1 但日志说"已锁定 2x"）。
-          // 锁速不需要，改成「内容脚本每秒校验，漂了就重设」更可靠。
-          if (Math.abs((v.playbackRate || 1) - rate) > 0.01) {
-            v.playbackRate = rate;
-            applied++;
-          }
-          n++;
-        } catch (_) {}
-      });
-      return { count: n, applied, rate };
-    },
+    /**
+     * 设置播放倍速。学习通优先走 Video.js 官方 setter / 原生倍速菜单，
+     * 只有裸 <video> 才回退到元素级锁定。返回值带页面回读的实际倍速，
+     * 内容脚本据此判断是否漂移，不再自己直接写 video.playbackRate（会绕过播放器内部状态）。
+     */
+    setRate: (args) => applyRateAll(args),
 
     probeQuiz,
     validate: validateAnswer,
@@ -865,18 +1236,31 @@
       } catch (e) {
         out.called.push('submitCheckTimes(抛错)');
       }
+      // ⚠ 必须按 #popok 精确定位确认按钮。
+      // 用「文字是『提交』的按钮」去点，会命中表单底部那个提交按钮 ——
+      // 确认框一直开着、提交根本没发生，而代码看起来"成功"。真机实测踩过。
       try {
-        const pop = document.querySelector('#workpop');
-        if (pop) { pop.style.display = 'none'; out.called.push('hide#workpop'); }
+        const ok2 = document.querySelector('#popok');
+        if (ok2 && isShown(ok2)) {
+          ok2.click();
+          out.called.push('click#popok');
+        }
       } catch (_) {}
       try {
-        const scope = document.querySelector('#workpop, #confirmSubWin, .layui-layer') || document;
-        const btns = Array.prototype.slice.call(scope.querySelectorAll('a, button, input[type=button], .btn'));
-        const yes = btns.find((b) => /^(确定|确认|提交|是)$/.test(((b.innerText || b.value || '') + '').trim()));
-        if (yes && yes.offsetParent !== null) {
-          yes.click();
-          out.called.push('click确认');
+        const scope = document.querySelector('#workpop, #confirmSubWin, .layui-layer') || null;
+        if (scope) {
+          // 只在弹层内部找，绝不在整个 document 里找"提交"
+          const btns = Array.prototype.slice.call(scope.querySelectorAll('a, button, input[type=button], .btn'));
+          const yes = btns.find((b) => /^(确定|确认|提交|是)$/.test(((b.innerText || b.value || '') + '').trim()) && isShown(b));
+          if (yes) {
+            yes.click();
+            out.called.push('click确认(弹层内)');
+          }
         }
+      } catch (_) {}
+      try {
+        const pop = document.querySelector('#workpop');
+        if (pop && isShown(pop)) { pop.style.display = 'none'; out.called.push('hide#workpop'); }
       } catch (_) {}
       return out;
     },
@@ -948,36 +1332,17 @@
      */
     rateLimit: () => {
       try {
-        const vjs = window.videojs;
-        if (!vjs || typeof vjs.getPlayers !== 'function') return null;
-        const players = vjs.getPlayers();
-        let found = false, max = 1;
-        for (const k in players) {
-          const pl = players[k];
-          let rates = null;
-          try { rates = pl.options_ && pl.options_.playbackRates; } catch (_) {}
-          if (!Array.isArray(rates)) {
-            try {
-              const btn = pl.controlBar && pl.controlBar.getChild && pl.controlBar.getChild('playbackRateMenuButton');
-              rates = btn && (btn.playbackRates_ || (btn.options_ && btn.options_.playbackRates));
-            } catch (_) {}
-          }
-          if (Array.isArray(rates)) {
-            found = true;
-            if (!rates.length) {
-              max = Math.max(max, 1);
-            } else {
-              for (const r of rates) {
-                const n = Number(r);
-                if (isFinite(n) && n > max) max = n;
-              }
-            }
-          }
+        const medias = mediaCandidates();
+        for (const video of medias) {
+          const player = findPlayerForVideo(video);
+          if (!player) continue;
+          const info = rateInfoForPlayer(player, video);
+          if (info.status === 'allowed' && info.rates.length) return Math.max.apply(null, info.rates);
+          if (info.status === 'disabled') return 1;
+          return null;
         }
-        return found ? max : null;
-      } catch (_) {
-        return null;
-      }
+      } catch (_) {}
+      return null;
     },
 
     /** 播放器状态快照 */

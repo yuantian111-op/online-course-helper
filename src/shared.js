@@ -53,6 +53,11 @@
       // 页面上已经答过的题不动它（尊重你自己的作答）
       skipAnswered: true,
       maxAiBatch: 40,
+      // 题干字体加密（.font-cxsecret）时，用页面里那张自定义字体反查回真字。
+      // 关掉的话遇到加密题只能看到乱码，答案没法保证。
+      fontDecode: true,
+      // 反查出来的字可信度低于这个值就当没解出来（0~1）
+      fontMinConfidence: 0.62,
     },
 
     ai: {
@@ -60,6 +65,17 @@
       baseUrl: 'https://api.deepseek.com',
       apiKey: '',
       model: 'deepseek-chat',
+      // ── 视觉答题 ────────────────────────────────────────────────
+      // 题干被 .font-cxsecret 加密、或读出来的文字明显是乱码时，
+      // 直接把题目截图交给有视觉能力的模型看，绕开字体问题。
+      vision: true,
+      // 视觉模型可以和文本模型不同（中转站常见）。留空 = 跟 model 一样。
+      visionModel: '',
+      visionTimeoutMs: 120000,
+      // 一张图长边最大像素。1280 是"题面还看得清"和"请求别太贵"的平衡点。
+      visionMaxEdge: 1280,
+      // 一次请求最多带几张图。图越多越慢越贵，超过就分批。
+      visionBatch: 6,
       temperature: 0,
       maxTokens: 4096,
       timeoutMs: 90000,
@@ -207,18 +223,27 @@
     const key = hash(n);
     const prev = out[key];
     const m = meta || {};
+    const incoming = String(answer);
+    const incomingSource = m.source || 'manual';
+    // 来源优先级：官方回收 = 手动导入 > AI/普通题库。
+    // 低优先级来源不能把高优先级答案覆盖掉 —— 以前一条 AI 猜测会把刚回收的
+    // 官方答案冲掉，题库越用越不准。冲突仍然记录下来，但答案保留更可信的那条。
+    const rank = (src) => ({ official: 3, manual: 3, import: 3, bank: 1, ai: 1 }[src] || 1);
+    const accept = !prev || incoming === prev.a || rank(incomingSource) >= rank(prev.source);
+    const nextAnswer = accept ? incoming : prev.a;
+    const nextSource = accept ? incomingSource : (prev.source || 'manual');
     out[key] = {
       q: String(stem),
       n,
-      a: String(answer),
-      type: m.type || 'unknown',
-      options: m.options || null,
-      source: m.source || 'manual',
+      a: nextAnswer,
+      type: (accept ? m.type : prev.type) || m.type || 'unknown',
+      options: (accept ? (m.options || null) : (prev.options || null)) || m.options || null,
+      source: nextSource,
       ts: (prev && prev.ts) || Date.now(),
       updatedAt: Date.now(),
       hits: prev ? (prev.hits || 0) : 0,
-      conflict: (prev && prev.a !== String(answer))
-        ? { prev: prev.a, prevSource: prev.source, ts: Date.now() }
+      conflict: (prev && prev.a !== incoming)
+        ? { prev: prev.a, prevSource: prev.source, incoming: incoming, incomingSource: incomingSource, ts: Date.now() }
         : ((prev && prev.conflict) || null),
     };
     return out;
@@ -367,6 +392,177 @@
   }
 
   /* ================================================================== *
+   * 6. 字体加密（font-cxsecret）反查
+   *
+   * 学习通的章节测验/作业有大量题干被替换成私用区字形：DOM 里读出来是
+   *   「马撰思撱义毳撴不撮分割的三个撱譒撯成部分是指（）」
+   * 屏幕上看到的却是
+   *   「马克思主义理论不可分割的三个主要组成部分是指（）」
+   *
+   * 原理：页面用 @font-face 引入一张字形被置换过的字体，code point 没变、
+   * 每个码位指到的**字形轮廓**被换成了别的字。所以光读 textContent 永远是乱的，
+   * 但「这张字体里码位 X 画的是哪个字」是可以算出来的 —— 拿标准字体逐个比对
+   * 字形轮廓的指纹即可。反查表建一次就缓存，之后按字查表，成本接近 0。
+   *
+   * 必须注意的两件事：
+   *   1) @font-face 的 src 大概率是跨域的（study.chaoxing.com），
+   *      fetch 需要走后台（content script 会被 CORS 拦），所以这里只做纯计算，
+   *      真正的取字体字节放到 bg.js。
+   *   2) 字体一旦反查失败（轮廓不匹配/子集化了私有字形），
+   *      绝不能瞎猜 —— 返回 confidence 让上层决定要不要提示用户。
+   * ================================================================== */
+
+  /** 一个字形轮廓的指纹：只取「有没有墨」的粗网格，抗缩放、抗 hinting。 */
+  function glyphFingerprint(d, gridSize) {
+    const n = gridSize || 8;
+    const bits = new Uint8Array(n * n);
+    if (!d) return null;
+    try {
+      const contours = d.contours || [];
+      for (const c of contours) {
+        const pts = c.points || [];
+        for (const p of pts) {
+          // 坐标是字体单位（通常 upem=1000 或 2048），先归一化
+          const nx = Math.min(0.9999, Math.max(0, (p.x - d.xMin) / Math.max(1, d.xMax - d.xMin)));
+          const ny = Math.min(0.9999, Math.max(0, (p.y - d.yMin) / Math.max(1, d.yMax - d.yMin)));
+          // 字体坐标 y 向上，网格 y 向下
+          const gx = Math.floor(nx * n);
+          const gy = Math.floor((1 - ny) * n);
+          if (gx >= 0 && gx < n && gy >= 0 && gy < n) bits[gy * n + gx] = 1;
+        }
+      }
+    } catch (_) {
+      return null;
+    }
+    let s = '';
+    for (let i = 0; i < bits.length; i++) s += bits[i] ? '1' : '0';
+    return s;
+  }
+
+  /** 两个指纹的汉明距离换算成 0~1 的相似度 */
+  function fpScore(a, b) {
+    if (!a || !b || a.length !== b.length) return 0;
+    let same = 0;
+    for (let i = 0; i < a.length; i++) if (a[i] === b[i]) same++;
+    return same / a.length;
+  }
+
+  /**
+   * 用「标准字体」给出一批候选字的轮廓指纹。
+   * @param {Array<{ch:string, d:object}>} glyphs  标准字体里每个字的轮廓（由调用方解码字体得到）
+   * @returns {Object<string,string>} ch -> fingerprint
+   */
+  function buildFingerprints(glyphs, gridSize) {
+    const out = {};
+    for (const g of glyphs || []) {
+      if (!g || !g.ch) continue;
+      const fp = glyphFingerprint(g.d, gridSize);
+      if (fp) out[g.ch] = fp;
+    }
+    return out;
+  }
+
+  /**
+   * 核心反查：给「加密字体的码位→轮廓」和「标准字的轮廓指纹」，
+   * 算出「码位→真字」。
+   *
+   * @param {Array<{code:number, d:object}>} secretGlyphs
+   * @param {Object<string,string>} stdFp  ch -> fingerprint
+   * @param {number} minScore
+   * @returns {{map:Object<number,string>, confidence:Object<number,number>, matched:number, total:number}}
+   */
+  function decodeFontMap(secretGlyphs, stdFp, minScore) {
+    const thr = minScore == null ? 0.62 : minScore;
+    const map = {};
+    const confidence = {};
+    let matched = 0;
+    const chars = Object.keys(stdFp || {});
+    const secretFps = [];
+    for (const g of secretGlyphs || []) {
+      if (!g || g.code == null) continue;
+      const fp = glyphFingerprint(g.d, 8);
+      if (!fp) continue;
+      secretFps.push({ code: g.code, fp });
+    }
+    for (const item of secretFps) {
+      let best = null;
+      let bestScore = 0;
+      for (const ch of chars) {
+        const s = fpScore(item.fp, stdFp[ch]);
+        if (s > bestScore) { bestScore = s; best = ch; }
+      }
+      if (best && bestScore >= thr) {
+        map[item.code] = best;
+        confidence[item.code] = bestScore;
+        matched++;
+      }
+    }
+    return { map, confidence, matched, total: secretFps.length };
+  }
+
+  /**
+   * 用反查表把一段乱码文本还原。
+   * 表里没有的字符原样保留 —— 宁可留一个乱码，也不要猜错一个字。
+   */
+  function applyFontMap(text, map) {
+    const s = String(text == null ? '' : text);
+    if (!map) return s;
+    let out = '';
+    for (const ch of s) {
+      const code = ch.codePointAt(0);
+      const real = map[code];
+      out += real || ch;
+    }
+    return out;
+  }
+
+  /**
+   * 这段文字像不像被字体加密过？
+   * 主判据是「私用区字符占比」—— 学习通的 font-cxsecret 常常直接把码位搬到私用区；
+   * 辅助判据是「常用字缺失率」：加密后码位还在 CJK 区，但换成了一堆生僻字。
+   * 两条都不满足就当没加密，绝不乱改用户看到的文字。
+   */
+  function looksEncrypted(text) {
+    const s = String(text == null ? '' : text);
+    if (!s) return false;
+    let pua = 0, cjk = 0, rare = 0;
+    const common = commonHanzi();
+    for (const ch of s) {
+      const c = ch.codePointAt(0);
+      if (c >= 0xE000 && c <= 0xF8FF) pua++;
+      if (c >= 0x4E00 && c <= 0x9FFF) {
+        cjk++;
+        if (common.size && !common.has(ch)) rare++;
+      }
+    }
+    if (pua > 0 && pua >= Math.max(1, Math.floor(s.length * 0.2))) return true;
+    if (cjk >= 8 && common.size && rare / cjk > 0.55) return true;
+    return false;
+  }
+
+  /**
+   * 常用汉字表：直接用浏览器内置的 GBK 解码器现场生成 GB2312 一级+二级字（6768 字），
+   * 不往扩展里塞任何字表资源。TextDecoder('gbk') 是 Encoding Standard 强制要求的，
+   * Chrome 一定有；万一没有就返回空集合，让 looksEncrypted 只用私用区判据。
+   */
+  let _commonHanzi = null;
+  function commonHanzi() {
+    if (_commonHanzi) return _commonHanzi;
+    const set = new Set();
+    try {
+      const dec = new TextDecoder('gbk');
+      for (let hi = 0xB0; hi <= 0xF7; hi++) {
+        for (let lo = 0xA1; lo <= 0xFE; lo++) {
+          const s = dec.decode(new Uint8Array([hi, lo]));
+          if (s && s.length === 1 && s !== '\uFFFD') set.add(s);
+        }
+      }
+    } catch (_) {}
+    _commonHanzi = set;
+    return set;
+  }
+
+  /* ================================================================== *
    * 6. 答案 → 选项的匹配（把 AI/题库给的答案对到具体 DOM 选项上）
    * ================================================================== */
 
@@ -381,6 +577,24 @@
     if (!opts.length) return picked;
     let a = String(answer == null ? '' : answer).trim();
     if (!a) return picked;
+
+    // 题库/回写会把多选答案存成「选项原文|||选项原文」。必须按分隔符拆开逐项精确匹配，
+    // 不能先 norm 再拿整串做包含判断：那样 「是」会同时命中「不是」和「是」，
+    // 一个包含另一个的选项会被一起选中。
+    if (type !== 'fill' && type !== 'short' && /\|\|\||\x01/.test(a)) {
+      const parts = a.split(/\|\|\||\x01/).map((x) => x.trim()).filter(Boolean);
+      if (parts.length > 1) {
+        const subType = type === 'judge' ? 'single' : type;
+        let ok = true;
+        for (const part of parts) {
+          const got = resolveChoice(part, opts, subType);
+          if (!got.length) { ok = false; break; }
+          for (const L of got) if (!picked.includes(L)) picked.push(L);
+        }
+        if (ok && picked.length) return dedupePreserveOrder(picked);
+        picked.length = 0;
+      }
+    }
 
     // 判断题：先按「对/错」这类语义找
     const truthy = /^(对|正确|是|true|T|√|✓|Y|yes)$/i;
@@ -398,14 +612,15 @@
       }
     }
 
-    // 纯字母串，如 "ACD"
-    const letters = a.replace(/[^A-Za-z]/g, '').toUpperCase();
+    // 纯字母串，如 "ACD"。只接受「全是合法选项字母」的串：
+    // 以前 "DNA" 这种文本答案会被拆成 D/N/A，再凭容错丢掉 N 选中 D、A。
+    const compact = a.replace(/[\s,，、;；/|]/g, '');
+    const letters = /^[A-Za-z]+$/.test(compact) ? compact.toUpperCase() : '';
     const labels = opts.map((o) => String(o.label).toUpperCase());
-    if (letters && letters.length <= labels.length + 2) {
-      const hit = letters.split('').filter((ch) => labels.includes(ch));
-      // 至少命中一个，且没剩多少无效字符时才认
-      if (hit.length && hit.length >= letters.length - 1) {
-        for (const h of hit) if (!picked.includes(h)) picked.push(h);
+    if (letters && letters.length <= labels.length) {
+      const chars = letters.split('');
+      if (chars.every((ch) => labels.includes(ch))) {
+        for (const h of chars) if (!picked.includes(h)) picked.push(h);
         return dedupePreserveOrder(picked);
       }
     }
@@ -413,9 +628,22 @@
     // 答案写的是选项原文 → 精确/包含匹配
     const na = norm(a);
     if (na) {
+      // 先找规范化后完全相等的选项。原文答案优先精确命中，
+      // 防止「北京」把「北京上海」也一起选中。
       for (const o of opts) {
         const no = norm(o.text);
-        if (no && (no === na || no.includes(na) || na.includes(no))) {
+        if (no && no === na) {
+          if (!picked.includes(o.label)) picked.push(o.label);
+        }
+      }
+      if (picked.length) {
+        if (type === 'single' || type === 'judge') return [picked[0]];
+        return dedupePreserveOrder(picked);
+      }
+      // 没有完全相等的再退到包含匹配（适合截短/带前后缀的答案）
+      for (const o of opts) {
+        const no = norm(o.text);
+        if (no && no.length >= 2 && (no.includes(na) || na.includes(no))) {
           if (!picked.includes(o.label)) picked.push(o.label);
         }
       }
@@ -459,6 +687,13 @@
     buildAiMessages, parseAiAnswers, normalizeAnswer, TYPE_LABEL,
     // 答案 → 选项
     resolveChoice,
+    // 字体加密反查
+    glyphFingerprint,
+    buildFingerprints,
+    decodeFontMap,
+    applyFontMap,
+    looksEncrypted,
+    commonHanzi,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = API;

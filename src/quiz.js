@@ -26,22 +26,33 @@
   const MY_SITE = CXH.pickSite && CXH.pickSite();
   if (!MY_SITE || MY_SITE.id !== 'chaoxing') return;
 
+  const IS_QUIZ_CHILD = (() => { try { return window.top !== window.self; } catch (_) { return true; } })();
+
   /* ================================================================== *
    * 常量表
    * ================================================================== */
   const SEL = {
-    roots: ['.TiMu', '.questionLi', '.question-item'],
+    // .singleQuesId 是作业/考试页另一种题根（真实页面实测存在）
+    roots: ['.TiMu', '.questionLi', '.question-item', '.singleQuesId'],
+    // 真实作业页的题干在 .Zy_TItle .fontLabel / h3.mark_name 里；
+    // 老结构（章节测验）是 .Zy_TItle .clearfix。都要认，且顺序不能乱。
     stem: [
       '.Zy_TItle .clearfix',
-      '.Zy_TItle',
+      '.Zy_TItle .fontLabel',
+      '.fontLabel',
+      'h3.mark_name',
       '.mark_name .colorDeep',
       '.splitS-left .mark_name',
       '.question-name .html-content-box',
+      '.Zy_TItle',
       ':scope > h3',
       ':scope > p',
     ],
     typeInput: ['input[id^="answertype"]', 'input[name^="answertype"]'],
-    optionText: ['.after', 'label:not(.before)', '.answer_p', '.textDIV', '.eidtDiv', '.option-result'],
+    optionText: ['.after', '.answer_p', '.textDIV', '.eidtDiv', '.option-result', 'label:not(.before)'],
+    // 真实作业页的选项是 <li role="radio|checkbox" data="A" onclick=...>，没有 input
+    optionLi: 'li[role="radio"], li[role="checkbox"], li[data], .answerBg, li.before-after, li.before-after-radio, li.before-after-checkbox',
+    optionLabelSpan: '.num_option, .num_option_dx, span[data]',
     optionInput: 'input[type=radio], input[type=checkbox]',
     // 复合题
     composite: ['.filling_answer', '.reading_answer'],
@@ -72,6 +83,119 @@
   ];
 
   const UNSUPPORTED = ['match', 'composite'];
+
+  /* ================================================================== *
+   * 零、字体加密（font-cxsecret）
+   *
+   * 学习通部分测验的题干被换成私用/错位字形：DOM 里读出来是乱码，
+   * 屏幕上却是正常汉字。题库查的是乱码 → 永远命中 0；AI 拿到的也是乱码 → 答不对。
+   * 这里在抽题前后做一次反查，把「码位 → 真字」的表建出来，
+   * 之后所有题干、答案回写、AI 提示词都用还原后的文本。
+   * ================================================================== */
+  const fontState = { map: null, tried: false, ok: false, detail: '', lastAttemptAt: 0, inFlight: null, seen: new Set() };
+
+  function decodeText(s) {
+    if (!fontState.map || !s) return s;
+    return CXH.font.apply(s, fontState.map);
+  }
+
+  /** 页面上还有没有没还原干净的加密题干 */
+  function hasEncryptedStem() {
+    try {
+      const els = document.querySelectorAll(SEL.fontSecret);
+      for (const el of els) {
+        if (CXH.text(el)) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /**
+   * 建反查表。用页面上所有 .font-cxsecret 的文字当样本 ——
+   * 样本越长，一次要反查的字越多，但摊到每题上的耗时反而更省。
+   */
+  async function buildFontMap(force) {
+    if (!CXH.font) { fontState.detail = 'font.js 没加载'; return false; }
+    if (!CXH.config || !CXH.config.quiz || CXH.config.quiz.fontDecode === false) {
+      fontState.detail = '设置里关掉了字体解密';
+      return false;
+    }
+    if (!hasEncryptedStem()) { fontState.detail = '页面上没有 .font-cxsecret'; return false; }
+
+    const parts = [];
+    try {
+      document.querySelectorAll(SEL.fontSecret).forEach((el) => {
+        const t = CXH.text(el);
+        if (t) parts.push(t);
+      });
+    } catch (_) {}
+    const sample = parts.join('');
+    if (sample.length < 2) { fontState.detail = '加密题干是空的'; return false; }
+
+    const codes = new Set(Array.from(sample).map((ch) => ch.codePointAt(0)));
+    // 已成功还原过、且当前页面所有加密字符都在已见过的集合里 → 直接复用
+    if (fontState.ok && fontState.map && Array.from(codes).every((c) => fontState.seen.has(c))) return true;
+    // 同一个页面可能同时触发 run/harvest，合并成一次解码
+    if (fontState.inFlight) return fontState.inFlight;
+    // 旧实现 tried=true 后永久返回 false：第一次字体还没加载好失败一次，
+    // 整场测验就再也不重试，只能整页降级。现在失败后允许冷却 1.5 秒再试。
+    if (!force && fontState.tried && Date.now() - fontState.lastAttemptAt < 1500) return false;
+    fontState.tried = true;
+    fontState.lastAttemptAt = Date.now();
+
+    const run = (async () => {
+      CXH.log('检测到 ' + parts.length + ' 处字体加密题干（' + sample.length + ' 字），开始反查字形…');
+      // 把"能不能反查"的前提条件先打出来：UV 抓到了几个、CSS 里有几个 @font-face。
+      try {
+        const st = CXH.font.status ? CXH.font.status() : null;
+        if (st) {
+          CXH.log('反查前提：本机参照字体 ' + (st.families || []).length + ' 种（' +
+            (st.families || []).slice(0, 5).join('/') + '）· 已抓到字体URL ' + st.urls +
+            ' 条 · CSS @font-face ' + st.cssFaces + ' 条');
+        }
+      } catch (_) {}
+      CXH.status('正在还原加密题干', 'busy');
+      try {
+        const r = await CXH.font.decode(sample);
+        if (!r || !r.map) {
+          fontState.detail = '没能匹配到字体（可能字体不在本页加载、或子集里没有这些字）';
+          try {
+            const dbg = CXH.font && CXH.font.debug;
+            if (dbg && dbg.runs && dbg.runs.length) {
+              const last = dbg.runs[dbg.runs.length - 1];
+              CXH.log('字体反查现场：' + (last.steps || []).join(' / '));
+              const g0 = (last.glyphs || [])[0];
+              if (g0) {
+                CXH.log('样例字 "' + g0.ch + '" top5=' +
+                  (g0.top || []).map((t) => t.ch + ':' + t.s).join(' '));
+              }
+            }
+          } catch (_) {}
+          CXH.log('⚠ 字体反查失败：' + fontState.detail +
+            '。本题干仍是乱码，题库和 AI 都可能答错，请自己核对。');
+          CXH.status('加密题干未能还原', 'warn');
+          return false;
+        }
+        fontState.map = r.map;
+        fontState.ok = true;
+        fontState.detail = r.url || '';
+        for (const c of codes) fontState.seen.add(c);
+        const preview = CXH.font.apply(sample.slice(0, 24), r.map);
+        CXH.log('字体反查成功：' + r.matched + '/' + r.total + ' 个字命中（参照字体 ' +
+          (r.refFamily || '?') + '，精确 ' + (r.exact || 0) + '，平均 ' +
+          Math.round((r.score || 0) * 100) + '%）');
+        CXH.log('还原样例：' + preview + '…');
+        CXH.status('加密题干已还原', 'run');
+        return true;
+      } catch (e) {
+        fontState.detail = String((e && e.message) || e);
+        CXH.log('字体反查出错：' + fontState.detail);
+        return false;
+      }
+    })();
+    fontState.inFlight = run;
+    try { return await run; } finally { if (fontState.inFlight === run) fontState.inFlight = null; }
+  }
 
   function cfg() { return (CXH.config && CXH.config.quiz) || CXH.S.DEFAULTS.quiz; }
   function aiCfg() { return (CXH.config && CXH.config.ai) || CXH.S.DEFAULTS.ai; }
@@ -104,12 +228,26 @@
   /** 题目 id：从 input 的 name/id 后缀取，例如 answer1234 → 1234 */
   function extractQid(root) {
     try {
-      const inp = root.querySelector('input[name^="answer"]:not([name^="answertype"]), input[id^="answer"]:not([id^="answertype"])');
+      // ⚠ 填空题的答题框是 <textarea name="answer444">，不是 input。
+      //   只查 input 会让填空题拿不到题号 → id 退化成 q4 → 回填时答案对错位置。
+      const inp = root.querySelector(
+        'input[name^="answer"]:not([name^="answertype"]), input[id^="answer"]:not([id^="answertype"]), ' +
+        'textarea[name^="answer"], textarea[id^="answer"]');
+
       if (inp) {
         const raw = inp.name || inp.id || '';
         const m = raw.match(/(\d+)/);
         if (m) return m[1];
       }
+      // 真实作业页：题号挂在选项 li 的 qid 上（同一题的 li 共用同一个 qid）
+      const li = root.querySelector('li[qid]');
+      if (li) {
+        const q = String(li.getAttribute('qid') || '');
+        if (/^\d+$/.test(q)) return q;
+      }
+      // 兜底：容器 id 形如 question123 / timu123 / singleQuesId
+      const m2 = String(root.id || '').match(/(\d{4,})/);
+      if (m2) return m2[1];
     } catch (_) {}
     return null;
   }
@@ -151,10 +289,88 @@
         return { type: 'judge', code: null, how: 'widget' };
       }
       if (radios.length) return { type: 'single', code: null, how: 'widget' };
+
+      // 真实作业页没有 input，靠 li[role] + data 判型
+      const roleLis = Array.from(root.querySelectorAll('li[role="radio"], li[role="checkbox"]'));
+      if (roleLis.length) {
+        const anyCheckbox = roleLis.some((li) => String(li.getAttribute('role')) === 'checkbox');
+        if (anyCheckbox) return { type: 'multi', code: null, how: 'role' };
+        const datas = roleLis.map((li) => String(li.getAttribute('data') || '').toLowerCase());
+        if (datas.length === 2 && datas.every((d) => d === 'true' || d === 'false')) {
+          return { type: 'judge', code: null, how: 'role' };
+        }
+        return { type: 'single', code: null, how: 'role' };
+      }
       if (root.querySelector('textarea')) return { type: 'fill', code: null, how: 'widget' };
     } catch (_) {}
 
     return { type: 'unknown', code: null, how: 'none' };
+  }
+
+  /**
+   * 真实作业页（doHomeWorkNew / exam）的选项**没有 input**：
+   *
+   *   <li role="checkbox" class="before-after-checkbox" onclick="addMultipleChoice(this)"
+   *       qid="411484618" qtype="1">
+   *     <label><span class="num_option_dx" data="A">A</span></label>
+   *     马克思主义哲学
+   *   </li>
+   *
+   * 判断题的 data 是 "true"/"false" 而不是字母；选中状态看 li[aria-checked]。
+   * 老代码只认 input，于是整页一道题都抽不到（日志表现为「识别到 0 道题」）。
+   */
+  const LETTER_RE = /^[A-Za-z]$/;
+
+  function optionLabelOf(li) {
+    // 1) 显式 data 属性（判断题会返回 true/false，不能当字母用）
+    const span = li.querySelector(SEL.optionLabelSpan);
+    if (span) {
+      const d = String(span.getAttribute('data') || '').trim();
+      if (d) return d;
+    }
+    const own = String(li.getAttribute('data') || '').trim();
+    if (own) return own;
+    // 2) 首个 <label> / 文本里的 A. 前缀
+    const t = CXH.text(li);
+    const m = t.match(/^([A-Za-z])[\.、．\s]/);
+    if (m) return m[1].toUpperCase();
+    return '';
+  }
+
+  function collectRoleOptions(root) {
+    let lis = [];
+    try { lis = Array.from(root.querySelectorAll(SEL.optionLi)); } catch (_) {}
+    // 别把复合题内部的 li 也捞进来
+    lis = lis.filter((li) => {
+      try { return li.closest('.TiMu, .questionLi, .question-item, .singleQuesId') === root; } catch (_) { return true; }
+    });
+    const out = [];
+    let auto = 0;
+    for (const li of lis) {
+      let label = optionLabelOf(li);
+      const judge = /^(true|false)$/i.test(label);
+      if (!label || (!judge && !LETTER_RE.test(label))) {
+        label = String.fromCharCode(65 + auto);
+      }
+      auto++;
+      // 选项正文 = li 的文本去掉开头那个字母标号
+      let text = CXH.text(li);
+      const span = li.querySelector(SEL.optionLabelSpan);
+      if (span) {
+        const st = CXH.text(span);
+        if (st && text.indexOf(st) === 0) text = text.slice(st.length).trim();
+      }
+      text = text.replace(/^[A-Za-z][\.、．\s]+/, '').trim();
+      out.push({
+        label: judge ? (/^true$/i.test(label) ? 'A' : 'B') : label.toUpperCase(),
+        text,
+        input: null,
+        el: li,
+        judgeValue: /^(true|false)$/i.test(label) ? label.toLowerCase() : null,
+        rawLabel: label,
+      });
+    }
+    return out;
   }
 
   /** 收集选项：以原生 input 为权威，配对的文本元素一起带上 */
@@ -164,6 +380,12 @@
     try { inputs = Array.from(root.querySelectorAll('ul li ' + SEL.optionInput + ', li ' + SEL.optionInput)); } catch (_) {}
     if (!inputs.length) {
       try { inputs = Array.from(root.querySelectorAll(SEL.optionInput)); } catch (_) {}
+    }
+
+    // 没有 input 但页面是「li[role] + aria-checked」那套 → 走角色版收集
+    if (!inputs.length) {
+      const role = collectRoleOptions(root);
+      if (role.length) return role;
     }
 
     if (inputs.length) {
@@ -211,7 +433,10 @@
     const id = String(el.id || '');
     const nm = String(el.name || '');
     if (/^answertype/i.test(id) || /^answertype/i.test(nm)) return true;
+    if (/^(type|qtype)\d*$/i.test(nm)) return true;
     if (String(el.type || '').toLowerCase() === 'hidden') return true;
+    // 藏在选项卡里的 input（真实作业页每个 li 里都有一个隐藏 radio）
+    try { if (el.closest && el.closest('li[role]')) return true; } catch (_) {}
     return false;
   }
 
@@ -249,9 +474,14 @@
       const li = el.closest('li') || el.parentElement;
       for (const p of [el, li]) {
         if (!p) continue;
+        // ★ 真实作业页的权威标记是 aria-checked。
+        //   绝不能拿 className 里的 "check" 判：选项基础类名就叫
+        //   before-after-checkbox，里面天生带 check —— 那样每个选项都会被判成"已选中"，
+        //   结果插件一个都不点。
         if (p.getAttribute && p.getAttribute('aria-checked') === 'true') return true;
         const cn = String(p.className || '');
-        if (/check_answer/.test(cn)) return true;
+        // 只认明确表示"选中"的类名，且要排除基础类名里的误伤
+        if (/(^|\s)(check_answer|check_answer_dx|isSelect|selected)(\s|$)/.test(cn)) return true;
         // 随堂练习的选项是 div，选中会给 .active
         if (/option-result|option-item/.test(cn) && /(^|\s)active(\s|$)/.test(cn)) return true;
         if (p.querySelector) {
@@ -283,7 +513,11 @@
 
   function extractOne(root, index) {
     const qid = extractQid(root);
-    const stem = CXH.firstText(root, SEL.stem).replace(/\s+/g, ' ').trim();
+    const rawStem = CXH.firstText(root, SEL.stem).replace(/\s+/g, ' ').trim();
+    // 题干里只要有一处 .font-cxsecret，就整段过一遍反查表。
+    // 表里没有的码位原样保留 —— 宁可留一个乱码，也不要猜错一个字。
+    const encrypted = !!root.querySelector(SEL.fontSecret);
+    const stem = encrypted ? decodeText(rawStem) : rawStem;
     const { type, code, how } = detectType(root, qid, stem);
     const options = collectOptions(root);
     const blanks = collectBlanks(root);
@@ -295,6 +529,8 @@
       qid,
       root,
       stem,
+      rawStem,
+      encrypted,
       type,
       code,
       how,
@@ -312,6 +548,17 @@
     CXH.log('识别到 ' + qs.length + ' 道题（容器 ' + sel + '）');
     const bad = qs.filter((q) => q.type === 'unknown' || q.unsupported);
     if (bad.length) CXH.log('其中 ' + bad.length + ' 道题题型无法处理（连线/完形阅读/未识别），会跳过');
+    // 题少的时候把每题的解剖结果打出来：类型、选项数、填空数、是否已答。
+    // 「明明有题却填不上」时，这几行是唯一能定位问题的线索。
+    if (qs.length && qs.length <= 12) {
+      const desc = qs.map(function (x) {
+        return '#' + (x.index + 1) + (x.qid ? '(' + x.qid + ')' : '') +
+          ' ' + x.type + (x.encrypted ? '·加密' : '') +
+          ' 选项' + x.options.length + ' 填空' + x.blanks.length +
+          (x.answered ? ' 已答' : '');
+      });
+      CXH.log('逐题解剖：' + desc.join(' | '));
+    }
     return qs;
   }
 
@@ -334,7 +581,51 @@
    * 这里只补上学习通特有的输入（选项是否被打乱）。
    */
   async function acquireAnswers(questions) {
-    return CXH.engine.acquireAnswers(questions, { answerAsText: shuffledOptions() });
+    const entries = await CXH.engine.acquireAnswers(questions, { answerAsText: shuffledOptions() });
+
+    // 兜底：题库和文本 AI 都没给出答案，而页面确实读不出干净文字（加密/乱码/空题干），
+    // 这时候不要再问文本模型了 —— 直接截图看。
+    const missing = [];
+    for (let i = 0; i < questions.length; i++) {
+      if (!entries[i] && !questions[i].unsupported) missing.push(i);
+    }
+    const dirty = missing.filter(function (i) {
+      const q = questions[i];
+      return q.encrypted || !q.stem || q.stem.length < 4;
+    });
+    if (dirty.length && !CXH.engine.visionReady()) {
+      // 这里必须说清楚"为什么没答"，否则用户只知道"答不出"，
+      // 不知道差的是一个 API Key。报告里 AI=关 就是这个状态。
+      const a = (CXH.config && CXH.config.ai) || {};
+      let why = '看图答题没启用';
+      if (!a.enabled) why = '设置里「AI 答题」没打开';
+      else if (!a.apiKey) why = '设置里没填 API Key';
+      else if (a.vision === false) why = '设置里「看图答题」被关掉了';
+      else if (!CXH.vision) why = 'vision.js 没加载（重新加载扩展）';
+      CXH.log('⚠ 有 ' + dirty.length + ' 道题读不出干净题干，需要用视觉答题，但' + why);
+      CXH.status('需要配 AI 才能答加密题', 'warn');
+    }
+    if (dirty.length && CXH.engine.visionReady()) {
+      CXH.log('有 ' + dirty.length + ' 道题读不出干净题干，改用截图让模型直接看');
+      try {
+        const sub = dirty.map(function (i) { return questions[i]; });
+        const got = await CXH.engine.acquireByVision(sub, { context: { chapter: currentChapterName() } });
+        let hit = 0;
+        dirty.forEach(function (qi, k) {
+          if (got[k]) { entries[qi] = got[k]; hit++; }
+        });
+        if (hit) CXH.log('视觉作答补上 ' + hit + '/' + dirty.length + ' 题');
+      } catch (e) {
+        CXH.log('视觉作答出错：' + e.message);
+      }
+    }
+    return entries;
+  }
+
+  function currentChapterName() {
+    try {
+      return CXH.text(document.querySelector('.posCatalog_active .posCatalog_name')) || '';
+    } catch (_) { return ''; }
   }
 
   /* ================================================================== *
@@ -351,13 +642,24 @@
     if (optionSelected(o) === wantOn) return true;
 
     const attempts = [
+      // 有原生 input 就走它（兼容章节测验）
       () => o.input && o.input.click(),
-      () => o.el && o.el.click(),
+      // 真实作业页的选项是 <li onclick="addMultipleChoice(this)">，
+      // 必须把 click 事件真的发到 li 上，否则页面的 handler 不跑
       () => { if (o.el) CXH.realClick(o.el); },
+      () => o.el && o.el.click(),
       () => {
         const li = o.el && (o.el.closest('li') || o.el.parentElement);
-        const inp = li && li.querySelector(SEL.optionInput);
+        if (!li) return;
+        const inp = li.querySelector(SEL.optionInput);
         if (inp) inp.click();
+        else CXH.realClick(li);
+      },
+      () => {
+        // 有些模板把 handler 挂在内部的 label / span 上
+        const li = o.el && (o.el.closest('li') || o.el.parentElement);
+        const inner = li && (li.querySelector('label') || li.querySelector('.num_option_dx'));
+        if (inner) CXH.realClick(inner);
       },
     ];
 
@@ -366,6 +668,17 @@
       await CXH.sleep(160);
       if (optionSelected(o) === wantOn) return true;
     }
+    // 有些模板点了不动 aria-checked，只在内部 span 上加 check_answer_dx；
+    // 也有把状态写在父级 li 上的。最后再宽一点判一次。
+    try {
+      const li = o.el && (o.el.closest('li') || o.el.parentElement);
+      if (li && wantOn) {
+        const cn = String(li.className || '');
+        const span = li.querySelector(SEL.optionLabelSpan);
+        const scn = String((span && span.className) || '');
+        if (/check_answer|checked|active/.test(cn + ' ' + scn)) return true;
+      }
+    } catch (_) {}
     return false;
   }
 
@@ -475,6 +788,8 @@
     const o = opts || {};
     if (running) { CXH.log('答题流程正在运行中，忽略重复触发'); return; }
     if (!isQuizPage()) return false;
+    // 认领：告诉顶层这一帧有题，顶层就不会再喊"没找到可答的题目"
+    try { window.top.postMessage({ __cxhframe: true, role: 'quiz' }, '*'); } catch (_) {}
     running = true;
     try {
       if (!CXH.config || !CXH.config.enabled) { CXH.log('插件总开关是关的'); return false; }
@@ -493,25 +808,35 @@
         }
       } catch (_) {}
 
-      // 字体加密提醒：这类题目的字被替换过，题库和 AI 都可能答错
-      if (document.querySelector(SEL.fontSecret)) {
-        CXH.log('⚠ 本页题干使用了字体加密（font-cxsecret），文字可能不可靠，答案仅供参考');
-      }
+      // 字体加密：先建反查表，再抽题 —— 顺序不能反，
+      // 反了的话抽出来的 stem 是乱码，题库必然查不到（真机就是这个现象）。
+      await buildFontMap();
 
       CXH.status('正在识别题目', 'busy');
       let questions = extractAll();
 
+      // 反查表晚到（页面后加载字体）时补一遍
+      if (!fontState.ok && questions.some(function (q) { return q.encrypted; })) {
+        if (await buildFontMap(true)) {
+          questions = questions.map(function (q) {
+            if (!q.encrypted) return q;
+            return Object.assign({}, q, { stem: decodeText(q.rawStem) });
+          });
+          CXH.log('已用反查表刷新 ' + questions.filter(function (q) { return q.encrypted; }).length + ' 道加密题的题干');
+        }
+      }
+
       // 真实答题页常常先显示「正在加载中」，题目晚几秒才渲染进来。
       // 抽到 0 道就收工 = 页面上什么都不发生（这是「识别不到题目」的主因）。
       if (!questions.length) {
-        for (let i = 0; i < 8 && !questions.length; i++) {
-          CXH.log('还没识别到题目，1.5 秒后重试（' + (i + 1) + '/8）');
+        for (let i = 0; i < 20 && !questions.length; i++) {
+          CXH.log('还没识别到题目，1.5 秒后重试（' + (i + 1) + '/20）');
           await CXH.sleep(1500);
           questions = extractAll();
         }
       }
       if (!questions.length) {
-        CXH.log('等了约 12 秒仍然没识别到题目。点面板「诊断」把结果发我。');
+        CXH.log('等了约 30 秒仍然没识别到题目。点面板「诊断」把结果发我。');
         CXH.status('没识别到题目', 'warn');
         return false;
       }
@@ -549,7 +874,9 @@
           source: e ? e.source : null,
         });
 
-        // 顺手把 AI 的答案写回题库（越用越准）
+        // 顺手把 AI 的答案写回题库（越用越准）。
+        // ⚠ 视觉答案不写：它对应的题干是加密乱码，写进去的 key 下次永远查不到，
+        //   只会把一条垃圾数据留在库里。
         if (e && e.source === 'ai' && r.ok) {
           await CXH.engine.learnBack(q, e.answer, { source: 'ai' });
         }
@@ -558,7 +885,31 @@
       }
 
       CXH.preview(preview);
-      CXH.log('作答完成：成功 ' + filled + ' 题，失败 ' + failed + ' 题');
+
+      // 写完再回读一遍 DOM：点击"看起来成功"但页面没接住的模板很常见，
+      // 不回读的话日志会报「成功 N 题」而卷子其实是空的。
+      const check = countAnsweredOnPage(todo);
+      if (check.missing.length) {
+        // 区分两种"空"：
+        //   ① 本来就没答案（题库/文本/视觉都没给）→ 说"没答案"，不要说"点击没生效"
+        //   ② 有答案但没填进去 → 这才是"点击没有生效"
+        const noAns = check.missing.filter(function (n) {
+          // check.missing 存的是「第几题」= q.index + 1，按 index 反查更稳
+          const k = todo.findIndex(function (x) { return x.index + 1 === n; });
+          if (k < 0) return false;
+          const e2 = entries[k];
+          return !e2 || e2.answer == null || e2.answer === '';
+        });
+        const clickFail = check.missing.filter(function (n) { return noAns.indexOf(n) < 0; });
+        if (noAns.length) {
+          CXH.log('⚠ 第 ' + noAns.join('、') + ' 题没拿到答案（题库没命中、AI 也没给），所以是空的');
+        }
+        if (clickFail.length) {
+          CXH.log('⚠ 回读发现第 ' + clickFail.join('、') + ' 题有答案但没填进去（点击没有生效），请手动补一下');
+        }
+      }
+      CXH.log('作答完成：成功 ' + filled + ' 题，失败 ' + failed +
+        ' 题，页面回读确认已填 ' + check.done + '/' + todo.length + ' 题');
       CXH.status(filled + ' 题已填' + (failed ? '，' + failed + ' 题没填上' : ''), failed ? 'warn' : 'run');
 
       // 提交
@@ -578,9 +929,37 @@
     }
   }
 
+  /**
+   * 提交前用**页面真实状态**复核一遍，而不是只看 entries。
+   * 以前只信 entries：填不进去的题也算「有答案」，于是被当成全部答出直接提交，
+   * 结果是交了一份有空的卷子。现在以 DOM 为准。
+   */
+  function countAnsweredOnPage(questions) {
+    let done = 0;
+    const missing = [];
+    for (const q of questions) {
+      let ok = false;
+      try {
+        if (q.type === 'fill' || q.type === 'short') {
+          const blanks = collectBlanks(q.root);
+          ok = blanks.some((b) => String(b.value || b.innerText || '').trim().length > 0);
+        } else {
+          const opts = collectOptions(q.root);
+          ok = opts.some((o) => elSelected(o.el, o.input));
+        }
+      } catch (_) {}
+      if (ok) done++; else missing.push((q.index != null ? q.index + 1 : '?'));
+    }
+    return { done, missing };
+  }
+
   async function doSubmit(questions, entries) {
     const allAnswered = entries.length > 0 && entries.every((e) => e && e.answer != null && e.answer !== '');
-    if (cfg().submitOnlyWhenAllAnswered && !allAnswered) {
+    const page = countAnsweredOnPage(questions);
+    if (page.missing.length) {
+      CXH.log('页面上还有 ' + page.missing.length + ' 道题是空的（第 ' + page.missing.join('、') + ' 题）');
+    }
+    if (cfg().submitOnlyWhenAllAnswered && (!allAnswered || page.missing.length)) {
       CXH.log('有题没答上，按设置不自动提交（避免白扣分）');
       CXH.status('未全部答出，未提交', 'warn');
       return;
@@ -647,6 +1026,8 @@
     const { list } = pickRoots();
     if (!list.length) return false;
 
+    await buildFontMap();
+
     CXH.log('已批阅页面，开始回收官方答案…');
     CXH.status('回收答案中', 'busy');
 
@@ -656,8 +1037,10 @@
     for (let i = 0; i < list.length; i++) {
       const root = list[i];
       const qid = extractQid(root);
-      const stem = CXH.firstText(root, SEL.stem).replace(/\s+/g, ' ').trim();
+      let stem = CXH.firstText(root, SEL.stem).replace(/\s+/g, ' ').trim();
       if (!stem) { skipped++; continue; }
+      // 加密题干必须先还原，否则入库的是一条谁也查不到的乱码
+      if (root.querySelector(SEL.fontSecret)) stem = decodeText(stem);
 
       const { type } = detectType(root, qid, stem);
       const options = collectOptions(root);
@@ -726,29 +1109,114 @@
    * 对外接口
    * ================================================================== */
   let quizPollTimer = null;
+  let quizPollObserver = null;
+
+  function stopQuizPoll() {
+    if (quizPollTimer) { clearInterval(quizPollTimer); quizPollTimer = null; }
+    if (quizPollObserver) { try { quizPollObserver.disconnect(); } catch (_) {} quizPollObserver = null; }
+  }
 
   /** 页面上还没有题目时持续轮询 —— 题目往往是异步渲染进来的 */
   function pollForQuizPage() {
-    if (quizPollTimer) return;
+    if (quizPollTimer || quizPollObserver) return;
     let tries = 0;
+    const startedAt = Date.now();
+    const check = () => {
+      if (isQuizPage()) {
+        stopQuizPoll();
+        // 告诉顶层"这帧有题"，这样顶层就不会再报"没找到可答的题目"
+        try { window.top.postMessage({ __cxhframe: true, role: 'quiz' }, '*'); } catch (_) {}
+        CXH.log('题目已加载出来（第 ' + Math.max(1, tries) + ' 次探测），开始作答');
+        setTimeout(() => run(), 1200);
+        return true;
+      }
+      return false;
+    };
     quizPollTimer = setInterval(() => {
       tries++;
-      if (isQuizPage()) {
-        clearInterval(quizPollTimer); quizPollTimer = null;
-        CXH.log('题目已加载出来（第 ' + tries + ' 次探测），开始作答');
-        setTimeout(() => run(), 1200);
-        return;
+      if (check()) return;
+      if (tries === 20) {
+        CXH.log('已经等了约 30 秒，题目还没加载出来，继续等（最多 5 分钟）…');
       }
-      if (tries >= 20) {
-        clearInterval(quizPollTimer); quizPollTimer = null;
-        CXH.log('等了约 30 秒，这个页面上仍然没有题目。点面板「诊断」把结果发我。');
+      if (Date.now() - startedAt >= 300000) {
+        stopQuizPoll();
+        // 顶层才提示。子帧（播放器壳、任务点壳）本来就不该有题，
+        // 以前每条都刷一句，报告里全是噪音，反而掩盖了真正有题的那一帧。
+        if (!IS_QUIZ_CHILD) {
+          CXH.log('等了约 5 分钟，这个页面上仍然没有题目。点面板「诊断」把结果发我。');
+        }
       }
     }, 1500);
+    // DOM 一变化就立刻检查，不必干等下一次 1.5 秒心跳；MutationObserver 在
+    // 题目 iframe/题目列表插入那一刻就能接上，降低「加载慢就错过」的概率。
+    try {
+      quizPollObserver = new MutationObserver(() => { if (quizPollTimer || quizPollObserver) check(); });
+      quizPollObserver.observe(document.documentElement || document.body, { childList: true, subtree: true });
+    } catch (_) { quizPollObserver = null; }
+  }
+
+  /**
+   * 手动「截图看题」：不查题库、不问文本 AI，直接截当前页的题交给视觉模型。
+   * 用在两种场合：
+   *   ① 题干被字体加密，自动流程没跑通
+   *   ② 页面上明明有题，但插件识别不到（套壳 iframe / canvas 渲染）
+   */
+  async function runVision(opts) {
+    if (!isQuizPage()) return { ok: false, message: '本页没识别到题目' };
+    if (!CXH.engine.visionReady()) {
+      return { ok: false, message: '看图答题没启用：设置里打开「AI 答题」+「看图答题」并填 API Key' };
+    }
+    let questions = extractAll();
+    if (!questions.length) {
+      await CXH.sleep(1500);
+      questions = extractAll();
+    }
+    if (!questions.length) return { ok: false, message: '本页没识别到题目（先用诊断看看 .TiMu/.questionLi 有几个）' };
+
+    CXH.status('截图看题中', 'busy');
+    const entries = await CXH.engine.acquireByVision(questions, { context: { chapter: currentChapterName() } });
+    let filled = 0, failed = 0;
+    const preview = [];
+    for (let i = 0; i < questions.length; i++) {
+      const q2 = questions[i];
+      const e2 = entries[i];
+      let r = { ok: false, reason: '没有答案' };
+      if (e2) r = await fillOne(q2, e2);
+      if (r.ok) filled++; else failed++;
+      preview.push({
+        index: q2.index,
+        stem: String(q2.stem || '').slice(0, 60),
+        answer: e2 ? String(e2.answer) : '',
+        source: e2 ? e2.source : null,
+      });
+    }
+    CXH.preview(preview);
+    CXH.status('截图看题：' + filled + ' 题已填', failed ? 'warn' : 'run');
+    return { ok: filled > 0, message: '截图看题完成：成功 ' + filled + ' 题，失败 ' + failed + ' 题' };
   }
 
   CXH.quiz = {
     run,
+    runVision,
     harvest,
+    /** 手动触发一次字体反查（面板「诊断」旁边的按钮会用到） */
+    decodeFonts: function () { fontState.tried = false; return buildFontMap(true); },
+    fontState: function () { return { ok: fontState.ok, detail: fontState.detail, mapped: fontState.map ? Object.keys(fontState.map).length : 0 }; },
+    /** 给诊断用：本帧的答题状态一句话说清 */
+    quizState: function () {
+      try {
+        const { sel, list } = pickRoots();
+        if (!list.length) return '本帧无题（容器 ' + (sel || '-') + ' 为 0）';
+        const qs = list.map(function (root, i) { return extractOne(root, i); });
+        const enc = qs.filter(function (x) { return x.encrypted; }).length;
+        const done = qs.filter(function (x) { return x.answered; }).length;
+        return '本帧 ' + qs.length + ' 题（' + sel + '），已答 ' + done +
+          (enc ? '，加密题干 ' + enc : '') +
+          (fontState.ok ? '，字体已还原 ' + (fontState.map ? Object.keys(fontState.map).length : 0) + ' 字' : '');
+      } catch (e) {
+        return '状态读取失败：' + ((e && e.message) || e);
+      }
+    },
     extractAll,
     isQuizPage,
     isReviewPage,
@@ -773,9 +1241,11 @@
   };
 
   window.addEventListener('cxh:quiz-now', () => {
-    const p = window.CXH.pageInfo();
-    if (isReviewPage()) harvest();
-    else if (isQuizPage()) run({ force: true });
-    else CXH.log('本页没有识别到题目');
+    if (isReviewPage()) { harvest(); return; }
+    if (isQuizPage()) { run({ force: true }); return; }
+    // 本帧没题不代表页面上没题：题通常在卡片 iframe 里。
+    // 这里只提示「本帧没题」，把"是不是别的帧有题"交给跨帧总线（video.js 的广播）。
+    if (IS_QUIZ_CHILD) return;   // 子帧没题就安静点，别刷屏
+    CXH.log('本帧没有题目，已通知子页面去找（题通常在内嵌的作业 iframe 里）');
   });
 })();

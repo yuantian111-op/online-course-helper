@@ -39,7 +39,7 @@
     // 弹题
     quizRoot: ['.ans-videoquiz', '.tkItem', '.ans-timelineobjects'],
     quizSubmit: ['#videoquiz-submit', '.ans-videoquiz-submit'],
-    quizContinue: ['#videoquiz-continue'],
+    quizContinue: ['#videoquiz-continue', '.ans-videoquiz-continue', '.videoquiz-continue', '.ans-videoquiz .continue'],
     // 目录 / 下一节
     catalog: ['#coursetree', '.posCatalog_select'],
     catalogItem: '.posCatalog_select',
@@ -88,10 +88,53 @@
   }
 
   /* 指挥者收各帧汇报 */
-  const reports = { player: null, jobs: null };
+  const reports = { player: null, jobs: null, quizClaimed: false };
+  let reportsMutedUntil = 0;
+
+  /** 顶层 #iframe 当前的 knowledgeid —— 用来剔除上一节迟到的 player/jobs 汇报 */
+  function currentKnowledgeId() {
+    try {
+      const f = document.querySelector('#iframe');
+      const src = f ? String(f.getAttribute('src') || '') : '';
+      let m = src.match(/knowledgeid=(\d+)/i);
+      if (m) return m[1];
+      try {
+        const d = f && f.contentDocument;
+        if (d) {
+          m = String(d.location.href || '').match(/knowledgeid=(\d+)/i);
+          if (m) return m[1];
+        }
+      } catch (_) {}
+    } catch (_) {}
+    return '';
+  }
+
+  /** 汇报帧所属的 knowledgeid（播放器帧自己 URL 没有，就往上找 cards 帧） */
+  function frameKnowledgeId(win) {
+    try {
+      let w = win;
+      for (let i = 0; i < 5 && w; i++) {
+        const href = String((w.location && w.location.href) || '');
+        const m = href.match(/knowledgeid=(\d+)/i);
+        if (m) return m[1];
+        if (w === window.top) break;
+        w = w.parent;
+      }
+    } catch (_) {}
+    return '';
+  }
 
   function onFrameMsg(d) {
+    if (d.role === 'quiz') { reports.quizClaimed = true; return; }
     if (!IS_TOP) return;
+    if (d.role === 'player' || d.role === 'jobs') {
+      // 刚切章节的 1.5 秒内，上一帧的汇报还在路上，先不收
+      if (Date.now() < reportsMutedUntil) return;
+      const cur = currentKnowledgeId();
+      const kid = d.data && d.data.kid;
+      // 章节对不上 = 上一节的陈旧汇报，绝不能拿它判定「本节已完成」
+      if (cur && kid && String(kid) !== String(cur)) return;
+    }
     if (d.role === 'player') reports.player = Object.assign({ at: Date.now() }, d.data);
     else if (d.role === 'jobs') reports.jobs = Object.assign({ at: Date.now() }, d.data);
     else if (d.role === 'log') CXH.log(d.line);
@@ -208,6 +251,9 @@
     forcedRate: 0,           // 最近一次实际下发的倍速
     lastRateSetAt: 0,
     rateResetCount: 0,       // 平台连续把倍速改回去的次数（兜底判定）
+    rateApplying: false,     // 正在等主世界完成原生设速
+    effectiveRate: null,     // 主世界回读到的真实可保持倍速（可能是原生档位夹过的值）
+    lastRateMsg: '',         // 上一次已提示过的倍速状态，避免每秒刷屏
   };
 
   /**
@@ -232,6 +278,41 @@
       if (v.querySelector && v.querySelector('source[src]')) return true;
     } catch (_) {}
     return false;
+  }
+
+  /**
+   * 给一个 <video>/<audio> 元素挂事件。换节时平台会整块重建播放器，
+   * 旧实现只在 startPlayer 里挂过一次 —— 新元素没有 pause/play/ended 监听，
+   * 「已恢复播放」日志没了，everPlayed 也永远是 false，自动播放关闭后
+   * 看门狗会误判成用户没播过而不再抢播。用 WeakSet 保证每个元素只挂一次。
+   */
+  const boundMedia = new WeakSet();
+  function bindMediaEvents(el) {
+    if (!el || boundMedia.has(el)) return;
+    boundMedia.add(el);
+    el.addEventListener('ended', () => {
+      CXH.log('本节视频播放完毕');
+      if (el === player.video) onPlayerEnded();
+    });
+    el.addEventListener('play', () => {
+      if (el !== player.video) return;
+      player.everPlayed = true;
+      // 记下是谁把播放拉起来的：真机排障时"视频自己又播了"必须能追到来源
+      if (player.lastResumeReason) {
+        CXH.log('已恢复播放（触发：' + player.lastResumeReason + '）');
+        player.lastResumeReason = '';
+      }
+    });
+    el.addEventListener('pause', () => {
+      if (el !== player.video) return;
+      // 每次被暂停都记一条（按 5 秒节流，避免平台疯狂 pause 刷屏）。
+      const now = Date.now();
+      if (now - (player.lastPauseLogAt || 0) > 5000) {
+        player.lastPauseLogAt = now;
+        CXH.log('播放器被暂停（' + (document.hidden ? '页面在后台' : '页面在前台') +
+          '，进度 ' + fmt(el.currentTime) + '）');
+      }
+    });
   }
 
   async function startPlayer() {
@@ -266,11 +347,7 @@
       if (!document.hidden) playerTick();
     });
 
-    v.addEventListener('ended', () => {
-      CXH.log('本节视频播放完毕');
-      onPlayerEnded();
-    });
-    v.addEventListener('play', () => { player.everPlayed = true; });
+    bindMediaEvents(v);
 
     // 尊重面板上的「自动播放」开关：关掉时不去点 play，等用户自己点。
     if (vcfg().autoPlay) {
@@ -304,6 +381,7 @@
     const cfg = vcfg();
     let rate = Number(cfg.playbackRate) || 1;
     if (rate > 16) { CXH.log('倍速超过上限 16，已忽略'); return; }
+    if (rate <= 0) rate = 1;
 
     // 平台允许的上限：视频课 doublespeed=0 时只有 1x，硬设 2x 会被 ratechange
     // 处理器 pause 掉。夹到上限比"看起来 2x、实际 1x"诚实，也不会被判异常。
@@ -317,24 +395,82 @@
     }
     player.forcedRate = rate;
 
-    if (rate === 1 && !force) return;
     const v = player.video;
-    let drifted = false;
-    if (v) {
-      try {
-        if (Math.abs((v.playbackRate || 1) - rate) > 0.01) {
-          v.playbackRate = rate;
-          drifted = true;
-        }
-      } catch (_) {}
-    }
+    if (!v || player.rateApplying) return;
+    if (player.effectiveRate == null) player.effectiveRate = rate;
+    const actual = Number(v.playbackRate) || 1;
+    const drifted = Math.abs(actual - player.effectiveRate) > 0.02;
+    // 注意：即使目标倍速是 1x 也要继续往下走，平台若把它改高要能纠回来。
+    if (!force && !drifted && Math.abs(player.effectiveRate - rate) < 0.01) return;
 
-    if (force || drifted) {
-      player.lastRateSetAt = Date.now();
-      CXH.page('setRate', { rate }).then((r) => {
-        if (force) CXH.log('播放速度设成 ' + rate + 'x（每秒校验，被播放器改回去会重新设）');
-      }).catch(() => {});
-    }
+    player.rateApplying = true;
+    player.lastRateSetAt = Date.now();
+    // ⚠ 学习通不能再从内容脚本直接写 v.playbackRate：那会绕过 Video.js 内部状态，
+    // 被它的 ratechange 处理器打回 1x 并暂停。全部交给主世界走原生 API / 菜单，
+    // 这里只传目标并回读它报告的真实生效倍速。
+    CXH.page('setRate', { rate, force: !!force }, 5000).then((r) => {
+      player.rateApplying = false;
+      if (!r || typeof r !== 'object') return;
+      const eff = Number(r.effectiveRate);
+      const actualNow = isFinite(eff) && eff > 0 ? eff : rate;
+      player.effectiveRate = actualNow;
+      player.forcedRate = actualNow;
+
+      // 原生档位低于用户请求时，把课程上限记下来，别每次心跳都去撞墙
+      if (Array.isArray(r.rates) && r.rates.length) {
+        const nativeMax = Math.max.apply(null, r.rates);
+        if (r.ok && nativeMax < rate) player.rateMax = player.rateMax ? Math.min(player.rateMax, nativeMax) : nativeMax;
+      }
+      // 播放器还没起播时原生 tech 可能暂时不接管速率：这类失败先不判死刑，
+      // 等播放开始后的下一次心跳再试；已经起播仍被拒绝才接受平台限制。
+      const notReadyYet = !r.ok && !player.everPlayed && v.readyState < 2;
+      if (!r.ok && r.strategy !== 'native-unknown' && r.strategy !== 'no-media' && !notReadyYet) {
+        player.rateMax = Math.max(1, actualNow);
+      }
+      if (r.ok && Math.abs(actualNow - rate) > 0.02) {
+        player.rateClamped = true;
+        if (!player.rateMax || actualNow < player.rateMax) player.rateMax = actualNow;
+      }
+
+      const msgKey = [rate, actualNow, r.strategy, r.ok, r.reason, notReadyYet].join('|');
+      if (force || msgKey !== player.lastRateMsg) {
+        player.lastRateMsg = msgKey;
+        const how = r.strategy || 'native';
+        if (r.ok) {
+          if (Math.abs(actualNow - rate) > 0.02 || r.clamped) {
+            CXH.log('课程原生档位上限 ' + actualNow + 'x（请求 ' + rate + 'x，策略 ' + how + '），已按 ' + actualNow + 'x 播放');
+            CXH.status('倍速已按课程原生档位 ' + actualNow + 'x', 'warn');
+          } else {
+            CXH.log('播放速度设成 ' + actualNow + 'x（策略 ' + how + '，页面回读 ' + r.actual + 'x；每秒校验）');
+          }
+        } else {
+          const why = r.strategy === 'native-disabled' ? '本课程关闭了倍速'
+            : r.strategy === 'native-no-faster-rate' ? '本课程没有高于 1x 的原生档位'
+            : r.strategy === 'native-unknown' ? '没能确认播放器原生倍速档位（' + (r.reason || 'unknown') + '）'
+            : (r.reason || how);
+          if (notReadyYet) {
+            CXH.log('播放器尚未就绪，' + rate + 'x 倍速稍后重试（当前 ' + actualNow + 'x，策略 ' + how + '）');
+          } else {
+            CXH.log('本课程未接受 ' + rate + 'x 倍速：' + why + '。保持当前 ' + actualNow + 'x，不再反复改速（策略 ' + how + '）');
+            CXH.status('课程限制倍速，当前 ' + actualNow + 'x', 'warn');
+          }
+        }
+      }
+    }).catch((e) => {
+      player.rateApplying = false;
+      if (force) CXH.log('设置倍速失败：' + ((e && e.message) || e));
+    });
+  }
+
+  /** 用户在面板/设置里改了倍速：清掉上一轮的「课程上限」结论，重新探测后再试。 */
+  function retryRateNow() {
+    player.rateMax = null;
+    player.rateClamped = false;
+    player.rateResetCount = 0;
+    player.effectiveRate = null;
+    player.lastRateMsg = '';
+    player.lastRateSetAt = 0;
+    detectRateLimit().then(() => applyRate(true));
   }
 
   /** 这一帧有没有拿到用户交互授权（拿不到时 unmute 可能被浏览器掐掉播放） */
@@ -413,6 +549,7 @@
     }
 
     resuming = true;
+    player.lastResumeReason = reason || '';
     const mode = vcfg().silenceMode || 'volume';
     try {
       // 先按用户设定的静音方式直接播 —— 多数时候页面已经有了用户手势，
@@ -492,7 +629,17 @@
         player.lastTime = -1;
         player.lastChangeAt = Date.now();
         player.stallRetries = 0;
-        applyRate(true);
+        player.rateMax = null;
+        player.rateClamped = false;
+        player.rateResetCount = 0;
+        player.forcedRate = 0;
+        player.lastRateSetAt = 0;
+        player.rateApplying = false;
+        player.effectiveRate = null;
+        player.lastRateMsg = '';
+        bindMediaEvents(v);
+        // 新播放器可能属于另一门课，倍速上限也要重新读取
+        detectRateLimit().then(() => applyRate(true));
         applySilence();
         resume('新播放器接管');
         CXH.log('检测到新的播放器实例，已重新接管');
@@ -506,18 +653,25 @@
     // 否则下一节播完时 onPlayerEnded 会被吞掉，自动下一节就永远不触发。
     if (!v.ended) player.endedHandled = false;
 
-    // 兜底：如果平台连续把倍速改回低值，说明它不允许更高倍速（rateLimit 读不到时用）
-    if (!player.rateMax && player.forcedRate > 1 && v.playbackRate < player.forcedRate - 0.1 &&
+    // 兜底：即使原生接口当时返回成功，平台随后仍连续把实际倍速打回低值，
+    // 说明这门口课实际不允许该档位。计数达到 3 次就接受平台的实际值，
+    // 不再每秒拉锯（原生接口已接受且保持的情况不会进入这个分支）。
+    if (!player.rateApplying && player.forcedRate > 1 && v.playbackRate < player.forcedRate - 0.1 &&
         Date.now() - player.lastRateSetAt < 3000) {
       player.rateResetCount++;
       if (player.rateResetCount >= 3) {
+        const resetCount = player.rateResetCount;
+        const triedRate = player.forcedRate;
         player.rateMax = Math.max(1, v.playbackRate);
         player.rateClamped = true;
-        CXH.log('平台连续 ' + player.rateResetCount + ' 次把倍速改回去，判定本课程不允许 ' +
-          player.forcedRate + 'x，已按 ' + player.rateMax + 'x 播放');
+        player.effectiveRate = player.rateMax;
+        player.forcedRate = player.rateMax;
+        player.rateResetCount = 0;
+        CXH.log('平台连续 ' + resetCount + ' 次把 ' + triedRate + 'x 打回去，' +
+          '判定本课程不允许该倍速，已按 ' + player.rateMax + 'x 播放');
         CXH.status('倍速已按课程上限 ' + player.rateMax + 'x', 'warn');
       }
-    } else if (v.playbackRate >= player.forcedRate - 0.1) {
+    } else if (!player.rateApplying && player.forcedRate > 0 && v.playbackRate >= player.forcedRate - 0.1) {
       player.rateResetCount = 0;
     }
 
@@ -562,7 +716,16 @@
           }
         }
       } else if (cfg.stallGuard && !advanced) {
-        if (now - player.lastChangeAt > 7000) {
+        // ⚠ 加载期不能判"卡住"。
+        // 真机实测：播放器点播放后要几十秒才读出 duration（readyState 0→4），
+        // 这期间 currentTime 恒为 0、paused 已经是 false。
+        // 旧代码 7 秒就报「视频卡住不动」，把一次正常加载判成故障，
+        // 而且每 7 秒一轮 play() 反复拉扯，服务端看到一串 play/pause。
+        // 判据改成：readyState >= 3 且 duration > 0 之后，才做卡住判定。
+        const loaded = (v.readyState >= 3) && isFinite(v.duration) && v.duration > 0;
+        if (!loaded) {
+          player.lastChangeAt = now;   // 加载中视为"还在动"，重置计时
+        } else if (now - player.lastChangeAt > 7000) {
           player.stallRetries++;
           if (player.stallRetries > (cfg.stallMaxRetry || 3)) {
             // 不要永久放弃，也不要每 7 秒刷一条日志：歇 1 分钟再来一轮
@@ -610,6 +773,7 @@
         ended: !!v.ended,
         rate: v.playbackRate,
         percent: d ? Math.round((t / d) * 100) : 0,
+        kid: frameKnowledgeId(window),
       },
     });
   }
@@ -618,11 +782,11 @@
     if (player.endedHandled) return;
     player.endedHandled = true;
     toTop({ role: 'log', line: '播放器报告：本节已播完' });
-    toTop({ role: 'player', data: { ended: true, currentTime: player.video ? player.video.currentTime : 0, duration: player.video ? player.video.duration : 0, percent: 100 } });
+    toTop({ role: 'player', data: { ended: true, currentTime: player.video ? player.video.currentTime : 0, duration: player.video ? player.video.duration : 0, percent: 100, kid: frameKnowledgeId(window) } });
   }
 
   commandHandlers['player:resume'] = () => resume('远程指令');
-  commandHandlers['player:rate'] = () => applyRate(true);
+  commandHandlers['player:rate'] = () => retryRateNow();
   commandHandlers['player:silence'] = () => applySilence();
 
   /* ================================================================== *
@@ -630,6 +794,9 @@
    * ================================================================== */
   let quizBusy = false;
   let lastQuizText = '';
+  let lastQuizOutcome = '';
+  let quizAttempts = 0;
+  let quizRetryAt = 0;
 
   function popupVisible() {
     if (firstVisible(SEL.quizSubmit)) return true;
@@ -686,20 +853,70 @@
     setInterval(async () => {
       if (quizBusy) return;
       if (!CXH.config || !CXH.config.enabled) return;
-      if (!popupVisible()) { lastQuizText = ''; return; }
+      if (!popupVisible()) {
+        // 弹题收起后才清空状态：同一道题在下一节再次出现时还能重新处理
+        lastQuizText = '';
+        lastQuizOutcome = '';
+        quizAttempts = 0;
+        quizRetryAt = 0;
+        return;
+      }
       const options = popupOptions();
+      if (!options.length) return;
       const stem = popupStem(options);
-      // 同一题已经处理过就跳过，避免反复点
       const sig = stem + '|' + options.map((o) => o.text).join('|');
-      if (sig === lastQuizText) return;
-      lastQuizText = sig;
-      await solvePopup(stem, options);
+      if (sig !== lastQuizText) {
+        lastQuizText = sig;
+        lastQuizOutcome = '';
+        quizAttempts = 0;
+        quizRetryAt = 0;
+      }
+      // 已确认提交成功的同一题不再重复点；瞬时失败（校验接口超时、
+      // 「继续」按钮还没渲染、后台 AI 临时 5xx）则退避后重试，
+      // 不能像旧版那样把签名永久拉黑导致视频一直卡在弹题上。
+      if (lastQuizOutcome === 'done' || lastQuizOutcome === 'manual' || lastQuizOutcome === 'noanswer' || lastQuizOutcome === 'gaveup') return;
+      if (Date.now() < quizRetryAt) return;
+      quizAttempts++;
+      const out = await solvePopup(stem, options);
+      lastQuizOutcome = out;
+      if (out === 'retry') {
+        if (quizAttempts >= 5) {
+          lastQuizOutcome = 'gaveup';
+          CXH.log('弹题已重试 ' + quizAttempts + ' 次仍未能完成，先停手，请手动处理这道弹题');
+          CXH.status('弹题需要你手动处理', 'warn');
+        } else {
+          quizRetryAt = Date.now() + Math.min(15000, 1500 * Math.pow(2, quizAttempts - 1));
+          CXH.log('弹题本次未完成，' + Math.round((quizRetryAt - Date.now()) / 1000) + ' 秒后重试（第 ' + quizAttempts + '/5 次）');
+        }
+      }
     }, 1200);
   }
 
-  async function solvePopup(stem, options) {
+  /**
+   * 视频弹题的题干来自播放器 Ext 组件，也可能被 font-cxsecret 加密。
+   * 播放器帧里一般没有 .font-cxsecret，但同源的课程页里有 —— 顶层建好的反查表
+   * 是我们能拿到的最便宜的解，拿不到就按原文走（题库/AI 都可能命中不了）。
+   */
+  let popupFontMap = null;
+  async function decodePopupText(text) {
+    if (!text) return text;
+    if (popupFontMap) return CXH.font ? CXH.font.apply(text, popupFontMap) : text;
+    try {
+      if (!CXH.font) return text;
+      const r = await CXH.font.decode(text);
+      if (r && r.map) {
+        popupFontMap = r.map;
+        return CXH.font.apply(text, r.map);
+      }
+    } catch (_) {}
+    return text;
+  }
+
+  async function solvePopup(rawStem, options) {
     quizBusy = true;
+    let outcome = 'retry';
     const mode = vcfg().popupQuiz || 'ask';
+    const stem = await decodePopupText(rawStem);
     try {
       CXH.log('检测到视频弹题：' + stem.slice(0, 40) + '…');
       CXH.status('正在作答弹题', 'busy');
@@ -707,7 +924,8 @@
       if (mode === 'manual') {
         CXH.log('按设置未自动作答，请手动点击选项');
         CXH.status('弹题等你手动作答', 'warn');
-        return;
+        outcome = 'manual';
+        return outcome;
       }
 
       const optList = options.map((o, i) => ({
@@ -718,7 +936,10 @@
       if (mode === 'first') {
         clickOptionByIndex(0);
         await submitAndContinue();
-        return;
+        // first 模式不保证选中的就是对的，提交后若弹题仍未收起由看门狗决定是否重试；
+        // 这里返回 retry 会在选项已点过的情况下再点一次，所以只按是否收起判断。
+        outcome = popupVisible() ? 'retry' : 'done';
+        return outcome;
       }
 
       // ---- ask 模式：题库 → AI → 官方校验接口 ----
@@ -755,6 +976,29 @@
         for (const L of letters) {
           const o = optList.find((x) => x.label === L);
           if (o) candidateOrder.push(o.text);
+        }
+      }
+
+      // ---- 没答案 + 有视觉能力 → 直接截弹题图让模型看 ----
+      // 弹题是模态层，截图范围小、识别率最高；而且题干常常是加密的，
+      // 文本模型拿到的就是乱码。这条兜底比文本 AI 更可靠。
+      if (!preferred && CXH.engine.visionReady && CXH.engine.visionReady()) {
+        try {
+          const root = firstEl(SEL.quizRoot) || document.body;
+          const shot = await CXH.vision.shotElement(root, { maxEdge: 900 });
+          if (shot && shot.dataUrl) {
+            const res = await CXH.send('CXH_AI_VISION_ANSWER', {
+              questions: [{ id: 'popup', type: qtype, image: shot.dataUrl, w: shot.w, h: shot.h }],
+              context: { course: courseName(), chapter: currentChapterName() },
+            });
+            const va = res.answers && res.answers.popup;
+            if (va) {
+              aiAnswer = va;
+              CXH.log('视觉模型给出弹题答案：' + va);
+            }
+          }
+        } catch (e) {
+          CXH.log('弹题视觉作答失败：' + e.message);
         }
       }
 
@@ -799,15 +1043,19 @@
       if (chosenIndex < 0) {
         CXH.log('弹题没拿到可用答案，按设置停手等你手动作答');
         CXH.status('弹题需你手动作答', 'warn');
-        return;
+        outcome = 'noanswer';
+        return outcome;
       }
 
       clickOptionByIndex(chosenIndex);
       await CXH.sleep(350);
-      await submitAndContinue();
+      outcome = (await submitAndContinue()) ? 'done' : 'retry';
+      return outcome;
     } catch (e) {
       CXH.log('弹题处理出错：' + e.message);
       CXH.status('弹题处理失败', 'err');
+      outcome = 'retry';
+      return outcome;
     } finally {
       quizBusy = false;
     }
@@ -831,21 +1079,41 @@
     } else {
       CXH.log('没找到弹题提交按钮，可能选项点击后自动提交');
     }
-    // 等「继续」按钮出现
-    const cont = await CXH.waitFor(() => {
-      const b = document.querySelector('#videoquiz-continue');
-      return b && CXH.visible(b) ? b : null;
+    // 等「继续」按钮出现；有些模板提交后自动收起弹层（没有继续按钮），
+    // 这也算成功，旧版只认 #videoquiz-continue 会把已通过的题误判为失败。
+    const cont = await CXH.waitUntil(() => {
+      const b = firstVisible(SEL.quizContinue);
+      if (b) return b;
+      const root = firstEl(['.ans-videoquiz', '.tkItem']);
+      if (root) {
+        const texts = root.querySelectorAll('button, a, span, div, input[type=button]');
+        for (const el of texts) {
+          if (!CXH.visible(el)) continue;
+          const t = CXH.text(el) || String(el.value || '').trim();
+          if (/^(继续|继续学习|继续播放|继续观看)$/.test(t)) return el;
+        }
+      }
+      if (!popupVisible()) return 'gone';
+      return null;
     }, { timeout: 10000, interval: 300 });
+    if (cont === 'gone') {
+      CXH.log('弹题已自动收起（无需点继续）');
+      CXH.status('弹题已通过', 'run');
+      await CXH.sleep(300);
+      resume('弹题后恢复');
+      return true;
+    }
     if (cont) {
       CXH.realClick(cont);
       CXH.log('已点「继续」恢复播放');
       CXH.status('弹题已通过', 'run');
       await CXH.sleep(500);
       resume('弹题后恢复');
-    } else {
-      CXH.log('没等到「继续」按钮。如果视频停住不动，请手动点一下页面的继续。');
-      CXH.status('弹题可能未通过', 'warn');
+      return true;
     }
+    CXH.log('没等到「继续」按钮，弹题仍然挡着页面；稍后自动重试，也可以手动点一下页面的继续。');
+    CXH.status('弹题提交后未收起，稍后重试', 'warn');
+    return false;
   }
 
   async function bankPut(stem, answer, optList, source) {
@@ -913,23 +1181,33 @@
     pdf: 'PDF', innerbook: '电子书', unknown: '未知任务',
   };
 
+  /**
+   * 每次都重新选一遍。平台有时在「.ans-attach-ct 常规卡片」和
+   * 「.ans-job-icon 另一套模板」之间切换；旧实现启动时把 JOB_SEL 定死，
+   * SPA 换章后结构变了就再也数不到任务点。仍然遵守「主选择器有货就只用主选择器」，
+   * 不会把父子节点重复计数。
+   */
+  function currentJobNodes() {
+    let list = [];
+    try { list = Array.from(document.querySelectorAll(SEL.attach[0])); } catch (_) {}
+    if (!list.length) {
+      try { list = Array.from(document.querySelectorAll(SEL.attach[1])); } catch (_) {}
+    }
+    return list;
+  }
+
   function startJobs() {
     if (jobsStarted) return true;
     // 两种任务点标记都认：.ans-attach-ct 是常规卡片，.ans-job-icon 是另一套模板。
     // 但**不能**把两个选择器拼在一起查：常规模板里 .ans-job-icon 是卡片的子元素，
     // 拼起来会把同一张卡片数两次，任务点永远"没完成"，自动下一节就废了。
     // 有主选择器就只用主选择器，一个都没有才退回备用选择器。
-    let JOB_SEL = SEL.attach[0];
-    let attaches = document.querySelectorAll(JOB_SEL);
-    if (!attaches.length) {
-      JOB_SEL = SEL.attach[1];
-      attaches = document.querySelectorAll(JOB_SEL);
-    }
+    const attaches = currentJobNodes();
     if (!attaches.length) return false;
     jobsStarted = true;
     const tick = () => {
       try {
-        const list = Array.from(document.querySelectorAll(JOB_SEL));
+        const list = currentJobNodes();
         if (!list.length) return;
         const total = list.length;
         let finished = 0;
@@ -943,7 +1221,7 @@
         }
         // 把「还没完成的是些什么」一并上报 —— 指挥者靠它判断该不该跳下一节，
         // 也靠它给出人能看懂的原因（而不是干等着不动）
-        toTop({ role: 'jobs', data: { total, finished, done: finished >= total, unfinished } });
+        toTop({ role: 'jobs', data: { total, finished, done: finished >= total, unfinished, kid: frameKnowledgeId(window) } });
       } catch (_) {}
     };
 
@@ -953,11 +1231,12 @@
     // class 变化立刻上报，比 2 秒轮询更及时
     try {
       const mo = new MutationObserver(tick);
-      mo.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
+      // 观察 documentElement：SPA 有时会重建 <body>，观察旧 body 会让监听静默失效
+      mo.observe(document.documentElement || document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
     } catch (_) {}
 
     CXH.log('检测到 ' + attaches.length + ' 个任务点：' +
-      Array.from(attaches).map((el) => JOB_LABEL[jobType(el)] || jobType(el)).join('、'));
+      attaches.map((el) => JOB_LABEL[jobType(el)] || jobType(el)).join('、'));
     return true;
   }
 
@@ -970,10 +1249,28 @@
     started: false,
     jumpAttempts: 0,      // 连续点了几次「下一节」都没检测到换节
     backoffUntil: 0,      // 冷却到这个时间点再试（不是永久放弃）
+    lastSig: '',
+    enteredAt: 0,
+    jumpTimes: [],
   };
 
   /** 正在验证上一次跳转有没有生效 —— 期间不要再点，免得连点 */
   let verifyingJump = false;
+
+  /** 失控保护：20 秒内连跳 8 次，说明任务点/空章节状态不同步，先停 30 秒 */
+  function allowJump(now) {
+    const arr = (conductor.jumpTimes || []).filter((t) => now - t < 20000);
+    if (arr.length >= 8) {
+      conductor.jumpTimes = [];
+      conductor.backoffUntil = now + 30000;
+      CXH.log('⚠ 20 秒内连续跳了 8 次，疑似空章节/任务点状态不同步，暂停 30 秒');
+      CXH.status('连续跳节过快，暂停 30 秒', 'warn');
+      return false;
+    }
+    arr.push(now);
+    conductor.jumpTimes = arr;
+    return true;
+  }
 
   function startConductor() {
     // 防重入：反复点「开始」不能叠加定时器
@@ -990,6 +1287,8 @@
     if (!hasCatalog) return false;
 
     conductor.started = true;
+    conductor.lastSig = chapterSignature();
+    conductor.enteredAt = Date.now();
     CXH.log('顶层：已接管课程页，等待任务点完成后自动跳转');
     setInterval(conductorTick, 1500);
     return true;
@@ -998,9 +1297,30 @@
   function conductorTick() {
     if (!CXH.config || !CXH.config.enabled) return;
     const cfg = vcfg();
-    const p = reports.player;
-    const j = reports.jobs;
     const now = Date.now();
+    // 只认新鲜的汇报。播放器/任务点 iframe 被销毁后不会再上报，
+    // 旧实现会把上一节残留的 ended:true / done:true 一直当成当前状态，
+    // SPA 切章稍慢或签名没变时就可能误判「已完成」乱跳。
+    const REPORT_TTL_MS = 12000;
+    const p = reports.player && (now - reports.player.at) <= REPORT_TTL_MS ? reports.player : null;
+    const j = reports.jobs && (now - reports.jobs.at) <= REPORT_TTL_MS ? reports.jobs : null;
+
+    const sig = chapterSignature();
+    if (!conductor.lastSig) {
+      conductor.lastSig = sig;
+      conductor.enteredAt = now;
+    } else if (sig !== conductor.lastSig) {
+      conductor.lastSig = sig;
+      conductor.enteredAt = now;
+      resetReports();
+      reportsMutedUntil = now + 1500;
+      verifyingJump = false;
+      conductor.jumpAttempts = 0;
+      conductor.backoffUntil = 0;
+      conductor.lastNextAt = 0;
+      CXH.log('检测到章节切换，已重置跳转状态');
+      CXH.status('已切换到新章节', 'run');
+    }
 
     // 状态显示
     if (p && p.duration) {
@@ -1016,6 +1336,43 @@
     // 一旦永久放弃，整门课的自动连播就废了（这是之前「会失效」的原因之一）。
     if (verifyingJump) return;
     if (now < (conductor.backoffUntil || 0)) return;
+
+    /*
+     * 容器章节下降。两种形态都要处理：
+     *   ① 空章节：内容区显示「暂无内容」；
+     *   ② 纯文字导语容器：像 7.3.4.1「教学内容」只显示「下面同学们来学习…」，
+     *      不是空页面，但里面没有任何 video/audio/任务点/题目/阅读器，
+     *      真正要做的是它下面的 7.3.4.1.1、7.3.4.1.2…。
+     * 旧实现只认「暂无内容」，第②种会一直停在「等渲染」，永远不会进入子小节。
+     * 判定必须保守：已经进入一段宽限期、没有任何新鲜的 player/jobs 汇报、
+     * 同源文档里也确实没有任何任务元素，才按容器处理；真视频页即使加载慢，
+     * 只要出现播放器/任务点或汇报就不会被误跳过。
+     */
+    let plainContentReady = false;
+    if (now - conductor.enteredAt > 2500) {
+      const empty = hasEmptyContent();
+      const noTaskDom = !empty && now - conductor.enteredAt > 6000 && !p && !j && !hasTaskContentInDom();
+      if (empty || noTaskDom) {
+        const entries = catalogEntries();
+        const child = findUnfinishedChild(entries);
+        if (child) {
+          if (now - conductor.lastNextAt < 1500) return;
+          if (!allowJump(now)) return;
+          conductor.lastNextAt = now;
+          const before = currentChapterKey();
+          CXH.log((empty ? '本节是空章节（暂无内容）' : '本节是无任务点的纯文字内容页') +
+            '，进入未完成子小节：' + String(child.text || '').slice(0, 40));
+          CXH.status('进入下一小节', 'busy');
+          const target = CXH.clickTargetFor ? CXH.clickTargetFor(child.nameEl) : child.nameEl;
+          CXH.realClick(target);
+          resetReports();
+          verifyJump(before);
+          return;
+        }
+        // 纯文字导语页本身没有子任务可进：当作已完成内容页，走正常的冷却/防连跳后下一节
+        if (noTaskDom) plainContentReady = true;
+      }
+    }
 
     /* 判「本节完成」，三种情况算完成：
      *   ① 任务点全绿
@@ -1034,6 +1391,7 @@
     if (jobsDone) { ready = true; why = '任务点全部完成'; }
     else if (onlyMediaLeft) { ready = true; why = '只剩视频任务点没刷状态'; }
     else if (playerEnded && noJobs) { ready = true; why = '无任务点的纯视频页已播完'; }
+    else if (plainContentReady) { ready = true; why = '无任务点的纯内容页（无可做的子小节）'; }
 
     // 用户显式打开了「没做完也跳」—— 用它兜住那些平台不给标记的奇葩章节
     const forceJump = !ready && cfg.autoNextForce && playerEnded;
@@ -1064,6 +1422,7 @@
       CXH.log('判定本节完成（' + why + '），准备进入下一节');
     }
 
+    if (!allowJump(now)) return;
     goNext();
   }
 
@@ -1094,47 +1453,261 @@
     return true;
   }
 
-  function findNextButton() {
-    for (const sel of SEL.nextBtn) {
-      let el = null;
-      try { el = document.querySelector(sel); } catch (_) {}
-      if (!el || !clickable(el)) continue;
-      if (CXH.visible(el)) return { el, how: sel };
-      let st = null;
-      try { st = getComputedStyle(el); } catch (_) {}
-      if (st && st.display !== 'none' && st.visibility !== 'hidden') {
-        return { el, how: sel + '（弱可见）' };
-      }
-    }
-    // 文案兜底
+  /** 目录项的名字元素 */
+  function catalogNameOf(el) {
+    try { return el.querySelector(SEL.catalogName) || el; } catch (_) { return el; }
+  }
+
+  /** 目录项编号（5 / 5.2 / 5.2.1），从名字里取，取不到再取整行 */
+  function catalogNumOf(el, nameEl) {
     try {
-      const cands = document.querySelectorAll('a, button, span, div, li');
-      for (const el of cands) {
-        const t = CXH.text(el);
-        if (!t || t.length > 12) continue;
-        if (!/^(下一节|下一章|下一课|下一个)$/.test(t)) continue;
-        if (!CXH.visible(el)) continue;
-        let hasInner = false;
-        for (const c of el.children) {
-          if (/^(下一节|下一章|下一课|下一个)$/.test(CXH.text(c))) { hasInner = true; break; }
-        }
-        if (hasInner) continue;   // 取最内层那个
-        if (!clickable(el)) continue;
-        return { el, how: '文案匹配' };
+      const title = el.getAttribute && el.getAttribute('title');
+      for (const t of [title, CXH.text(nameEl), CXH.text(el)]) {
+        if (!t) continue;
+        let m = /^\s*(\d+(?:\.\d+)*)\s+\S/.exec(t);
+        if (m) return m[1];
       }
+      // 整行文字里可能先出现任务数徽标（"1"），只认带点的章节号
+      const m2 = /(\d+(?:\.\d+){1,3})\s+\S/.exec(CXH.text(el));
+      if (m2) return m2[1];
     } catch (_) {}
-    return null;
+    return '';
+  }
+
+  function isActiveCatalog(el) {
+    try {
+      if (el.classList.contains('posCatalog_active') || el.querySelector('.posCatalog_active')) return true;
+      if (el.getAttribute('aria-current') === 'true') return true;
+      const scope = el.closest && el.closest('#coursetree, [class*="catalog"], [class*="chapter"]');
+      if (scope && (el.classList.contains('active') || el.classList.contains('current'))) return true;
+    } catch (_) {}
+    return false;
+  }
+
+  /** 目录项是否已绿勾（尽量认多种标记；认不出就当作未完成） */
+  function catalogFinished(el) {
+    try {
+      if (el.querySelector('.posCatalog_finished, .ans-job-finished, .icon-finished, .finished, .complete, .icon-dui, .dui')) return true;
+      const cls = String(el.className || '');
+      if (/finished|completed|\bdone\b/i.test(cls)) return true;
+    } catch (_) {}
+    return false;
   }
 
   /**
-   * 当前章节的标识，用来验证「点了下一节之后是不是真的换节了」。
-   *
-   * 只看 .posCatalog_active 是不够的：有些模板根本不移动这个 class，
-   * 结果每次跳转都被判成「没换节」，试三次就永久放弃自动连播。
-   * 所以多取几个信号拼起来：
+   * 目录项。优先老选择器 .posCatalog_select；新 UI 用泛化兜底：
+   * 右侧面板里以 "5.2.1 xxx" 开头的可点行（data-id/data-scoid/li/catalog 类）。
    */
+  function catalogEntries() {
+    const roots = CXH.deepRoots ? CXH.deepRoots() : [document];
+    const out = [];
+    const seen = [];
+    function add(el, nameEl) {
+      try {
+        if (!el || seen.indexOf(el) >= 0) return;
+        if (!CXH.visible(el)) return;
+        if (el.closest && el.closest('[data-cxh-ui]')) return;
+        const num = catalogNumOf(el, nameEl);
+        if (!num) return;
+        seen.push(el);
+        out.push({ el, nameEl, num, text: CXH.text(nameEl) || CXH.text(el) });
+      } catch (_) {}
+    }
+
+    for (const root of roots) {
+      let list = [];
+      try { list = root.querySelectorAll(SEL.catalogItem); } catch (_) {}
+      for (const el of list) add(el, catalogNameOf(el));
+    }
+
+    if (!out.length) {
+      const SEL_GENERIC = '[data-id], [data-scoid], [class*="catalog"], [class*="tree"], [class*="chapter"], li';
+      for (const root of roots) {
+        let list = [];
+        try { list = root.querySelectorAll(SEL_GENERIC); } catch (_) {}
+        for (const el of list) {
+          try {
+            const t = CXH.text(el);
+            if (!t || t.length > 100) continue;
+            if (!/^\s*\d+(?:\.\d+)*\s+\S/.test(t)) continue;
+            const scope = el.closest && el.closest('#selector, #coursetree, [class*="catalog"], [class*="tree"], [class*="chapter"]');
+            if (!scope) continue;
+            try {
+              const rr = el.getBoundingClientRect();
+              const inTree = el.closest('#selector, #coursetree');
+              if (!inTree && rr.left < window.innerWidth * 0.5) continue;
+            } catch (_) {}
+            add(el, el);
+          } catch (_) {}
+        }
+      }
+    }
+    return out;
+  }
+
+  /** 当前目录项下、还没完成的第一个子小节（5.2 → 5.2.1） */
+  function findUnfinishedChild(entries) {
+    const idx = entries.findIndex((e) => isActiveCatalog(e.el));
+    if (idx < 0) return null;
+    const cur = entries[idx];
+    if (!cur || !cur.num) return null;
+    const curDepth = cur.num.split('.').length;
+    for (let i = idx + 1; i < entries.length; i++) {
+      const e = entries[i];
+      if (!e.num) continue;
+      if (!e.num.startsWith(cur.num + '.')) {
+        if (e.num.split('.').length <= curDepth) break;
+        continue;
+      }
+      if (catalogLocked(e.el, e.nameEl)) continue;
+      if (catalogFinished(e.el)) continue;
+      return e;
+    }
+    return null;
+  }
+
+  /** 内容区是不是「暂无内容」的空章节（正文在 #iframe 的 cards 页里） */
+  function hasEmptyContent() {
+    try {
+      // 关键：空章节的「暂无内容」在 #iframe 的 contentDocument 里，
+      // 顶层 body 的 innerText 看不到 —— 之前只看顶层，5.4 这种空父节点永远识别不出来。
+      const f = document.querySelector('#iframe');
+      if (f) {
+        try {
+          const doc = f.contentDocument;
+          if (doc && doc.body) {
+            const it = doc.body.innerText || doc.body.textContent || '';
+            if (it.indexOf('暂无内容') >= 0) return true;
+            if (doc.querySelector('.no-content, .noContent, .empty-content, .empty-tip')) return true;
+          }
+        } catch (_) {}
+      }
+      const txt = (document.body && document.body.innerText) || '';
+      if (txt.indexOf('暂无内容') >= 0) return true;
+      if (document.querySelector('.no-content, .noContent, .empty-content, .empty-tip')) return true;
+    } catch (_) {}
+    return false;
+  }
+
+  /**
+   * 当前帧（含同源子 iframe）里有没有任何「真的要处理的内容」。
+   * 只用于区分「纯文字导语容器」与「真实任务页」：宁可多等一轮，
+   * 也不能把加载中的视频/测验/PDF 当成导语跳过。
+   */
+  function hasTaskContentInDom() {
+    let docs = [document];
+    try { docs = sameOriginDocs(document, 0); } catch (_) {}
+    for (const doc of docs) {
+      try {
+        for (const el of doc.querySelectorAll('video, audio')) {
+          if (CXH.visible(el) || (typeof hasSource === 'function' && hasSource(el))) return true;
+        }
+        for (const el of doc.querySelectorAll('.ans-attach-ct, .ans-job-icon')) {
+          if (CXH.visible(el) || (el.querySelector && el.querySelector('iframe'))) return true;
+        }
+        if (doc.querySelector('.TiMu, .questionLi, .question-item, .singleQuesId, .examPaper_subject, .subject_node, .questionBox')) return true;
+        if (doc.querySelector('#panView, .pdfViewer, .pdf-container, .ans-ppt, .ans-pdf, .innerbook-wrap, .ans-videoquiz')) return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  /**
+   * 找「下一节」。先按已知选择器，再按文案兜底。
+   * 新版 UI 可能把按钮放进 shadow DOM / 子 iframe，且只监听 pointerdown，
+   * 所以这里跨 shadowRoot/同源 iframe 找，并点「真正绑了事件的祖先」。
+   */
+  function findNextButton() {
+    const roots = CXH.deepRoots ? CXH.deepRoots() : [document];
+
+    // 先找真正可见的；「弱可见」（零尺寸/被模板隐藏）留到最后兜底。
+    // 以前这里一遇到隐藏的 #prevNextFocusNext 就直接返回，导致永远点不到
+    // 右下角那个真正可见的 .prev_next.next —— 诊断报告里三个候选已经实锤。
+    let weak = null;
+    for (const root of roots) {
+      for (const sel of SEL.nextBtn) {
+        let el = null;
+        try { el = root.querySelector(sel); } catch (_) {}
+        if (!el || !clickable(el)) continue;
+        if (CXH.visible(el)) return { el, how: sel };
+        if (!weak) {
+          let st = null;
+          try { st = (el.ownerDocument.defaultView || window).getComputedStyle(el); } catch (_) {}
+          if (st && st.display !== 'none' && st.visibility !== 'hidden') {
+            weak = { el, how: sel + '（弱可见）' };
+          }
+        }
+      }
+    }
+
+    // 文案兜底：收集所有候选，选「最像底部按钮」的那个
+    const cands = [];
+    for (const root of roots) {
+      let all = [];
+      try { all = root.querySelectorAll('a, button, span, div, li, [role="button"], [class*="next"], [class*="btn"]'); } catch (_) {}
+      for (const el of all) {
+        try {
+          const t = CXH.text(el);
+          if (!t || t.length > 16) continue;
+          if (!/^(下一节|下一章|下一课|下一个)[\s>»→·]*$/.test(t)) continue;
+          if (!CXH.visible(el)) continue;
+          if (el.closest && el.closest('[data-cxh-ui]')) continue;
+          const target = CXH.clickTargetFor ? CXH.clickTargetFor(el) : el;
+          if (!target || !clickable(target)) continue;
+          let r = { width: 0, height: 0, top: 0, left: 0 };
+          try { r = target.getBoundingClientRect(); } catch (_) {}
+          if (!r.width && !r.height) {
+            try { r = el.getBoundingClientRect(); } catch (_) {}
+          }
+          let score = (r.width * r.height) || 1;
+          if (r.top > window.innerHeight * 0.45) score += 100000; // 底部「下一节」优先
+          if (r.left > window.innerWidth * 0.55) score += 20000;  // 右下角优先
+          if (t === '下一节') score += 50000;
+          cands.push({ el: target, how: '文案匹配:' + t, score });
+        } catch (_) {}
+      }
+    }
+    if (cands.length) {
+      cands.sort((a, b) => b.score - a.score);
+      return { el: cands[0].el, how: cands[0].how };
+    }
+    return weak;
+  }
+
+  /**
+   * 章节签名：URL 的 chapterId + 当前目录项 + 卡片 iframe 的 knowledgeid + 标题。
+   * 用于在 SPA 里检测「已经换了章节」，从而清掉上一节的 player/jobs 陈旧汇报。
+   */
+  function chapterSignature() {
+    const parts = [];
+    try {
+      const u = new URL(location.href);
+      parts.push(u.searchParams.get('chapterId') || '');
+    } catch (_) {}
+    try {
+      const active = document.querySelector('.posCatalog_active');
+      if (active) parts.push(CXH.text(active).slice(0, 40));
+    } catch (_) {}
+    try {
+      const f = document.querySelector('#iframe');
+      const src = f ? String(f.getAttribute('src') || '') : '';
+      const m = src.match(/knowledgeid=(\d+)/i);
+      if (m) parts.push('kid:' + m[1]);
+      else if (src) parts.push('src:' + src.slice(-50));
+    } catch (_) {}
+    try {
+      const h = document.querySelector('.chapter-title, .catalog_title, #mainid h1, #mainid h2, .posCatalog_active .posCatalog_name');
+      if (h) parts.push(CXH.text(h).slice(0, 30));
+    } catch (_) {}
+    return parts.join('|') || location.href;
+  }
+
   function currentChapterKey() {
     const parts = [];
+    try {
+      const u = new URL(location.href);
+      parts.push('cid:' + (u.searchParams.get('chapterId') || ''));
+    } catch (_) {}
     try {
       const active = document.querySelector('.posCatalog_active');
       if (active) parts.push(CXH.text(active).slice(0, 40));
@@ -1176,10 +1749,12 @@
           CXH.status('跳转没验证成功，1 分钟后重试', 'warn');
         } else {
           CXH.log('⚠ 点了「下一节」但没检测到换节（第 ' + conductor.jumpAttempts + ' 次）');
+          CXH.status('没检测到换节，重试（' + conductor.jumpAttempts + '/3）', 'warn');
         }
       } else {
         conductor.jumpAttempts = 0;
         conductor.backoffUntil = 0;
+        CXH.status('已进入下一节', 'run');
       }
     } finally {
       verifyingJump = false;
@@ -1190,6 +1765,20 @@
 
   function goNext() {
     const before = currentChapterKey();
+
+    // 0) 当前是带未完成子小节的父节点（5.2 运动处方，内容区「暂无内容」）：
+    //    先进入 5.2.1，不要点全局「下一节」跳过它。
+    const entries = catalogEntries();
+    const child = findUnfinishedChild(entries);
+    if (child) {
+      const target = CXH.clickTargetFor ? CXH.clickTargetFor(child.nameEl) : child.nameEl;
+      CXH.log('本节是空章节，先进入未完成子小节：' + String(child.text || '').slice(0, 30));
+      CXH.status('进入下一小节', 'busy');
+      CXH.realClick(target);
+      resetReports();
+      verifyJump(before);
+      return;
+    }
 
     // 1) 官方「下一节」按钮
     const found = findNextButton();
@@ -1203,24 +1792,22 @@
     }
 
     // 2) 退而求其次：目录里当前节的下一项
-    const items = Array.from(document.querySelectorAll(SEL.catalogItem));
-    if (items.length) {
-      const idx = items.findIndex((el) =>
-        el.classList.contains('posCatalog_active') || !!el.querySelector('.posCatalog_active'));
+    if (entries.length) {
+      const idx = entries.findIndex((e) => isActiveCatalog(e.el));
 
-      // 找不到「当前节」标记时**绝不能**从第 0 项开始点 —— 那会往回跳到第一节。
-      // 这里原来写的是 for (let i = idx + 1; ...)，idx 为 -1 时就踩了这个坑。
       if (idx < 0) {
         CXH.log('目录里找不到「当前节」标记，已停止自动跳转（避免误跳到别的章节）');
         CXH.status('需要你手动进入下一节', 'warn');
         return;
       }
 
-      for (let i = idx + 1; i < items.length; i++) {
-        const nameEl = items[i].querySelector(SEL.catalogName) || items[i];
-        if (catalogLocked(items[i], nameEl)) continue;
-        CXH.log('本节已完成，跳转下一节目录项：' + CXH.text(nameEl).slice(0, 24));
-        CXH.realClick(nameEl);
+      for (let i = idx + 1; i < entries.length; i++) {
+        const e = entries[i];
+        if (catalogLocked(e.el, e.nameEl)) continue;
+        if (catalogFinished(e.el)) continue;
+        CXH.log('本节已完成，跳转下一节目录项：' + String(e.text || '').slice(0, 24));
+        const target = CXH.clickTargetFor ? CXH.clickTargetFor(e.nameEl) : e.nameEl;
+        CXH.realClick(target);
         CXH.status('正在进入下一节', 'busy');
         resetReports();
         verifyJump(before);
@@ -1412,14 +1999,14 @@
 
     reader.timer = setInterval(() => {
       reader.ticks++;
-      if (reader.ticks > 450) {   // 最多推进约 15 分钟（长 PDF 真有可能要这么久）
+      if (reader.ticks > 1800) {   // 最多推进约 60 分钟（长 PDF / 电子书确实可能要这么久）
         clearInterval(reader.timer); reader.timer = null;
-        CXH.log('阅读类任务点处理超时（约 15 分钟），停止自动推进，请手动看完。');
+        CXH.log('阅读类任务点处理超时（约 60 分钟），停止自动推进，请手动看完。');
         CXH.status('阅读内容需要你手动看完', 'warn');
         return;
       }
       if (reader.ticks === 150) {
-        CXH.log('阅读内容已经推进约 5 分钟，继续（最长 15 分钟）');
+        CXH.log('阅读内容已经推进约 5 分钟，继续（最长 60 分钟）');
       }
 
       let moved = false;
@@ -1532,29 +2119,35 @@
    */
   function scheduleAttachRetry() {
     if (attachTimer) return;
-    // 上一轮轮询过 40 次放弃后，手动点「▶ 开始」必须能重新开始计数，
-    // 否则 attachTries 从 41 开始，第一次 tick 就直接再次放弃。
+    // 手动点「▶ 开始」时必须能重新开始计数。
     attachTries = 0;
-    CXH.log('本帧暂时没找到视频/任务点/目录，开始轮询等待页面渲染（最多 60 秒）');
-    attachTimer = setInterval(async () => {
+    CXH.log('本帧暂时没找到视频/任务点/目录，开始等待页面渲染（前 60 秒每 1.5 秒检查，之后低频持续等待）');
+    const attempt = async () => {
+      attachTimer = null;
       attachTries++;
       let ok = false;
       try { ok = await tryAttach(); } catch (_) {}
       if (ok) {
-        clearInterval(attachTimer); attachTimer = null;
         CXH.log('第 ' + attachTries + ' 次尝试成功，已接管');
+        attachTries = 0;
         return;
       }
       if (attachTries === 20) {
         CXH.log('已经等了约 30 秒还没找到视频/任务点/目录。' +
           '如果视频明明在播，点面板上的「诊断」把结果发我。');
       }
-      if (attachTries >= 40) {
-        clearInterval(attachTimer); attachTimer = null;
-        CXH.log('放弃自动接管（等了约 60 秒）。点面板「诊断」可以看这一帧到底有什么。');
-        CXH.status('这个页面上没找到可接管的内容', 'warn');
+      if (attachTries === 40) {
+        CXH.log('等了约 60 秒仍未出现可接管内容，转入低频等待（每 5 秒检查一次，页面内容一出现会自动接管）。点面板「诊断」可以看这一帧到底有什么。');
       }
-    }, 1500);
+      if (attachTries >= 600) {
+        CXH.log('已等待约 30 分钟仍没找到可接管内容，停止自动等待。');
+        CXH.status('这个页面上没找到可接管的内容', 'warn');
+        attachTries = 0;
+        return;
+      }
+      attachTimer = setTimeout(attempt, attachTries < 40 ? 1500 : 5000);
+    };
+    attachTimer = setTimeout(attempt, 1500);
   }
 
   CXH.video = {
@@ -1568,7 +2161,10 @@
         rate: Number(cfg.playbackRate) || 1,
       }).catch(() => {});
 
-      if (await tryAttach()) return true;
+      if (await tryAttach()) {
+        if (attachTimer) { clearTimeout(attachTimer); attachTimer = null; }
+        return true;
+      }
       scheduleAttachRetry();
       return false;
     },
@@ -1603,15 +2199,57 @@
     broadcastDown({ cmd: 'player:resume' });
   });
 
+  /**
+   * 「答本页」也必须广播到子 frame。
+   *
+   * 真实结构是：题在卡片的孙 iframe 里（/mooc-ans/work/doHomeWorkNew），
+   * 而面板挂在顶层。以前 cxh:quiz-now 只在**当前帧**派发，
+   * 顶层没有题 → 日志刷「本页没识别到题目」，题却一直空着。
+   * 这里和 player 命令走同一条跨帧总线，所有 frame 都会收到。
+   */
+  window.addEventListener('cxh:quiz-now', () => {
+    broadcastDown({ cmd: 'quiz:now' });
+    // 顶层自己没题时，等 5 秒看看有没有子帧接活；没有就明说怎么办。
+    // 以前这里只有一句「本页没识别到题目」，用户完全不知道下一步该干什么。
+    if (IS_TOP && !(CXH.quiz && CXH.quiz.isQuizPage && CXH.quiz.isQuizPage())) {
+      setTimeout(() => {
+        if (reports.quizClaimed) return;
+        const hasJobs = !!document.querySelector('.ans-attach-ct, .ans-job-icon');
+        CXH.log('没有任何子页面认领这次答题。' +
+          (hasJobs
+            ? '本页有任务点卡片但里面不是题目 —— 先点上面的「章节测验」页签，等题目真正显示出来再点「答本页」。'
+            : '本页既没有题目也没有任务点，确认你停在的是「章节测验 / 作业」那一页。'));
+        CXH.status('没找到可答的题目', 'warn');
+      }, 5000);
+    }
+  });
+
+  commandHandlers['quiz:now'] = () => {
+    try {
+      if (!CXH.quiz || !CXH.quiz.isQuizPage()) return;   // 本帧没题就当没收到
+      CXH.quiz.run({ force: true });
+    } catch (e) {
+      CXH.log('答题命令执行失败：' + ((e && e.message) || e));
+    }
+  };
+
+  commandHandlers['quiz:vision'] = () => {
+    try {
+      if (CXH.quiz && CXH.quiz.runVision) CXH.quiz.runVision({ force: true });
+    } catch (e) {
+      CXH.log('截图看题命令执行失败：' + ((e && e.message) || e));
+    }
+  };
+
   window.addEventListener('cxh:config', () => {
-    applyRate(true);
+    retryRateNow();
     applySilence();
     broadcastDown({ cmd: 'player:rate' });
     broadcastDown({ cmd: 'player:silence' });
   });
 
   window.addEventListener('cxh:apply-rate', () => {
-    applyRate(true);
+    retryRateNow();
     broadcastDown({ cmd: 'player:rate' });
   });
 })();

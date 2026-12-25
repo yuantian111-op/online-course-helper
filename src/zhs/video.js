@@ -146,22 +146,37 @@
    * ================================================================== */
   let quizBusy = false;
   let lastQuizSig = '';
+  let quizDoneSig = '';
+  let quizAttempts = 0;
+  let quizRetryAt = 0;
 
   async function handleQuiz(dialog) {
     if (quizBusy) return;
     const mode = vcfg().popupQuiz || 'ask';
     const options = quizOptions(dialog);
+    if (!options.length) return;
     const stem = quizStem(dialog, options);
-    const sig = stem + '|' + options.length;
-    if (sig === lastQuizSig) return;   // 同一题处理过了，别反复点
-    lastQuizSig = sig;
+    // 选项原文也进签名：同一屏弹出下一题但题干恰好相同、选项变了也能识别
+    const sig = stem + '|' + options.map((el) => CXH.text(el)).join('|');
+    if (sig !== lastQuizSig) {
+      lastQuizSig = sig;
+      quizDoneSig = '';
+      quizAttempts = 0;
+      quizRetryAt = 0;
+    }
+    if (sig === quizDoneSig) return;          // 已提交成功，等弹层自己收起，别重复点
+    if (Date.now() < quizRetryAt) return;     // 退避中
 
     if (mode === 'manual') {
-      CXH.log('检测到知到弹题，按设置未自动作答（不答视频会卡住，请手动处理）');
-      CXH.status('弹题等你手动作答', 'warn');
+      if (!quizAttempts) {
+        quizAttempts = 1;
+        CXH.log('检测到知到弹题，按设置未自动作答（不答视频会卡住，请手动处理）');
+        CXH.status('弹题等你手动作答', 'warn');
+      }
       return;
     }
 
+    quizAttempts++;
     quizBusy = true;
     try {
       CXH.log('检测到知到弹题：' + stem.slice(0, 40) + '…');
@@ -206,7 +221,17 @@
       if (!ok) CXH.log('选项点击后没能确认选中，知到这版可能要求真实鼠标事件');
 
       await CXH.sleep(400);
-      await submitQuiz(dialog);
+      const clickedSubmit = await submitQuiz(dialog);
+      // 选中即提交 / 提交后弹层异步关闭：等它收起；既没点到提交、弹层又没收起，
+      // 当作可恢复失败，退避后重试（旧实现把签名永久记住，视频会一直卡住）。
+      let closed = false;
+      for (let i = 0; i < 12; i++) {
+        await CXH.sleep(250);
+        if (!quizDialog() || !CXH.visible(dialog)) { closed = true; break; }
+      }
+      if (!clickedSubmit && !closed) throw new Error('没找到可用的提交按钮，弹题仍未收起');
+      quizDoneSig = sig;
+      quizAttempts = 0;
 
       if (answer && source !== 'guess') {
         try {
@@ -225,6 +250,13 @@
       }
     } catch (e) {
       CXH.log('弹题处理出错：' + e.message);
+      quizRetryAt = Date.now() + Math.min(15000, 1500 * Math.pow(2, Math.max(0, quizAttempts - 1)));
+      if (quizAttempts >= 5) {
+        CXH.log('知到弹题已重试 ' + quizAttempts + ' 次仍未完成，请手动处理这道弹题');
+        CXH.status('弹题需要你手动处理', 'warn');
+      } else {
+        CXH.log('知到弹题本次未完成，' + Math.round((quizRetryAt - Date.now()) / 1000) + ' 秒后重试（第 ' + quizAttempts + '/5 次）');
+      }
     } finally {
       quizBusy = false;
     }
@@ -342,13 +374,13 @@
 
   async function goNext(cat) {
     const now = Date.now();
-    if (now - lastNextAt < 8000) return false;   // 冷却，别连点
+    if (now - lastNextAt < 8000) return 'retry';   // 冷却，别连点
     lastNextAt = now;
 
     const i = catalogIndex(cat);
     if (i < 0) {
-      CXH.log('目录里找不到"当前节"标记，无法自动跳转');
-      return false;
+      CXH.log('目录里找不到"当前节"标记，稍后重试（可能是目录正在重绘）');
+      return 'retry';
     }
     for (let j = i + 1; j < cat.items.length; j++) {
       const el = cat.items[j];
@@ -358,20 +390,24 @@
       CXH.status('正在进入下一节', 'busy');
       CXH.realClick(target);
       // 点击后确认真的切过去了（Autovisor 的做法）
-      const ok = await waitActive(cat, j);
-      if (!ok) CXH.log('点了下一节但没检测到切换，可能被拦或需要手动');
-      return true;
+      const ok = await waitActive(cat.id, j);
+      if (ok) return 'ok';
+      CXH.log('点了下一节但 10 秒内没检测到切换，稍后自动重试（可能是目录重绘慢或被拦）');
+      return 'retry';
     }
     CXH.log('已经是最后一节了');
     CXH.status('全部完成', 'run');
     CXH.setBadge('OK', '#16a34a');
-    return false;
+    return 'last';
   }
 
-  async function waitActive(cat, idx) {
+  async function waitActive(catId, idx) {
+    // 每次重新探测：平台切课后常把整个目录 DOM 重建，拿旧 cat.items 查 class
+    // 永远查不到 current，旧实现会把成功切换误判成失败。
     return CXH.waitUntil(() => {
-      const cur = catalogIndex(cat);
-      return cur === idx;
+      const fresh = detectCatalog();
+      if (!fresh) return false;
+      return catalogIndex(fresh) === idx;
     }, { timeout: 10000, interval: 400 });
   }
 
@@ -387,9 +423,27 @@
     captchaLatched: false,
     lastPullBackAt: 0,
     endedHandled: false,
+    endedBusy: false,
     lastResumeLogAt: 0,
     everPlayed: false,
+    lastNextFailLogAt: 0,
+    stallCooldownUntil: 0,
+    stallLogged: false,
   };
+
+  /** 给播放器元素挂事件（每个元素只挂一次）。换集时平台可能整块重建 <video>。 */
+  const boundMedia = new WeakSet();
+  function bindMedia(el) {
+    if (!el || boundMedia.has(el)) return;
+    boundMedia.add(el);
+    el.addEventListener('play', () => { if (el === P.video) P.everPlayed = true; });
+    // 事件驱动：ended 一到就进入下一节判定，不必等下一次 1.5 秒心跳。
+    // onEnded 自带 endedBusy/endedHandled 防重入，和 tick 里的检查不会重复点击。
+    el.addEventListener('ended', () => {
+      if (el !== P.video) return;
+      onEnded(detectCatalog()).catch(onTickError);
+    });
+  }
 
   function applyRate(force) {
     const v = P.video;
@@ -524,6 +578,14 @@
       await handleQuiz(dialog);
       return;
     }
+    // 弹层收起后清空签名：同一道弹题在下一节再次出现时还能正常处理。
+    // 旧实现 lastQuizSig 永不复位，第二次出现同题就直接跳过，视频一直卡住。
+    if (lastQuizSig) {
+      lastQuizSig = '';
+      quizDoneSig = '';
+      quizAttempts = 0;
+      quizRetryAt = 0;
+    }
 
     // ---- 3. 正常播放维护 ----
     // 平台换集/切课时可能把 <video> 整个换掉；老引用断了就重新找，
@@ -537,12 +599,17 @@
       P.lastChangeAt = Date.now();
       P.stallRetries = 0;
       P.endedHandled = false;
+      P.endedBusy = false;
+      if (P.retryTimer) { clearTimeout(P.retryTimer); P.retryTimer = null; }
       P.everPlayed = false;
+      P.stallCooldownUntil = 0;
+      P.stallLogged = false;
+      bindMedia(v);
       CXH.log('知到：检测到新的播放器实例，已重新接管');
     }
 
     // 同一实例换集时 ended 会回到 false，必须复位，否则下一节播完不会触发 goNext
-    if (!v.ended) P.endedHandled = false;
+    if (!v.ended) { P.endedHandled = false; P.endedLogged = false; }
 
     // 平台会重置倍速，所以每次心跳都校正（Autovisor 每 2 秒一轮）
     applyRate(false);
@@ -554,7 +621,7 @@
 
     if (v.ended) {
       report(v, cat);
-      onEnded(cat);
+      onEnded(cat).catch(onTickError);
       return;
     }
 
@@ -574,13 +641,32 @@
       P.lastTime = v.currentTime;
       P.lastChangeAt = now;
       P.stallRetries = 0;
+      P.stallCooldownUntil = 0;
+      P.stallLogged = false;
       progressReconcile(cat, v);
-    } else if (vcfg().stallGuard && now - P.lastChangeAt > 9000) {
-      P.stallRetries++;
-      if (P.stallRetries > (vcfg().stallMaxRetry || 3)) {
-        CXH.log('视频多次卡住不动，已停止重试');
-        CXH.status('视频卡住', 'warn');
+    } else if (vcfg().stallGuard && !v.paused && now - P.lastChangeAt > 9000) {
+      // 加载期（readyState 不到 3 / 还没有时长）不判卡住，否则会把正常缓冲
+      // 当成故障反复 play()。真正卡住才重试；重试用完休息一分钟再来一轮，
+      // 旧实现重试 3 次后永久停手，网络恢复或缓冲完成后也不会再救。
+      const loaded = v.readyState >= 3 && isFinite(v.duration) && v.duration > 0;
+      if (!loaded) {
+        P.lastChangeAt = now;
+      } else if (now < P.stallCooldownUntil) {
+        // 冷却中，安静等待
+      } else if (P.stallCooldownUntil) {
+        P.stallCooldownUntil = 0;
+        P.stallRetries = 0;
+        P.stallLogged = false;
+        P.lastChangeAt = now;
+      } else if (P.stallRetries >= (vcfg().stallMaxRetry || 3)) {
+        P.stallCooldownUntil = now + 60000;
+        if (!P.stallLogged) {
+          P.stallLogged = true;
+          CXH.log('视频多次卡住不动，先暂停重试 1 分钟（可能是网络或视频源问题）');
+          CXH.status('视频卡住，稍后重试', 'warn');
+        }
       } else {
+        P.stallRetries++;
         CXH.log('视频卡住不动，尝试恢复（第 ' + P.stallRetries + ' 次）');
         P.lastChangeAt = now;
         resume('卡住恢复');
@@ -591,15 +677,52 @@
   }
 
   async function onEnded(cat) {
-    if (P.endedHandled) return;
-    P.endedHandled = true;
-    CXH.log('本节视频播放完毕');
+    if (P.endedHandled || P.endedBusy) return;
+    // 「自动下一节」关着时绝不能先把 endedHandled 置 true：
+    // 否则用户播完后在面板里打开自动连播，本节的 ended 事件已经被吞掉，再也不会跳。
     if (!vcfg().autoNext) return;
-    // 给平台一点时间把进度刷到 100，别立刻切走（否则丢进度）
-    await CXH.sleep(Math.max(3000, Number(vcfg().nextDelayMs) || 2500));
-    // 视频结束时目录可能刚被平台重绘过，重新探测一次再跳
-    const nowCat = detectCatalog() || cat;
-    if (nowCat) await goNext(nowCat);
+    P.endedBusy = true;
+    try {
+      if (!P.endedLogged) {
+        P.endedLogged = true;
+        CXH.log('本节视频播放完毕');
+      }
+      // 给平台一点时间把进度刷到 100，别立刻切走（否则丢进度）
+      await CXH.sleep(Math.max(3000, Number(vcfg().nextDelayMs) || 2500));
+      // 视频结束时目录可能刚被平台重绘过，重新探测一次再跳
+      const nowCat = detectCatalog() || cat;
+      if (!nowCat) {
+        const now = Date.now();
+        if (now - (P.lastNextFailLogAt || 0) > 30000) {
+          P.lastNextFailLogAt = now;
+          CXH.log('视频已播完但暂时识别不到课程目录，稍后自动重试');
+        }
+        return;
+      }
+      const r = await goNext(nowCat);
+      if (r === 'ok' || r === 'last') {
+        P.endedHandled = true;
+        if (P.retryTimer) { clearTimeout(P.retryTimer); P.retryTimer = null; }
+      } else if (r === 'retry') {
+        const now = Date.now();
+        if (now - (P.lastNextFailLogAt || 0) > 15000) {
+          P.lastNextFailLogAt = now;
+          CXH.log('自动下一节尚未成功，保持重试（不重复点提交/不拖进度条）');
+          CXH.status('等待进入下一节…', 'warn');
+        }
+        // 不依赖下一次 tick 还能看到 ended=true：有些播放器播完后会把 ended
+        // 复位。自己排下一次重试，保证第一次切课失败后一定会再试。
+        if (!P.retryTimer) {
+          P.retryTimer = setTimeout(() => {
+            P.retryTimer = null;
+            if (P.endedHandled) return;
+            onEnded(detectCatalog()).catch(onTickError);
+          }, 4000);
+        }
+      }
+    } finally {
+      P.endedBusy = false;
+    }
   }
 
   function report(v, cat) {
@@ -624,29 +747,45 @@
    * ================================================================== */
   let retryTimer = null;
   let retryTries = 0;
+  let lastTickErrorLogAt = 0;
+
+  function onTickError(e) {
+    // 心跳里的异常以前被 .catch(()=>{}) 完全吞掉：一旦某次 tick 抛错，
+    // 用户只看到状态停住、没有任何日志。现在节流上报，便于诊断。
+    const now = Date.now();
+    if (now - lastTickErrorLogAt < 10000) return;
+    lastTickErrorLogAt = now;
+    CXH.log('知到主循环异常：' + String((e && e.stack) || e));
+  }
 
   /** 知到的播放器也是异步插进来的，只试一次就放弃等于什么都不做 */
   function scheduleRetry() {
     if (retryTimer) return;
-    // 放弃过一轮后，用户点「▶ 开始」要能重新从 0 计数
     retryTries = 0;
-    CXH.log('知到：暂时没找到播放器，开始轮询等待渲染（最多 60 秒）');
-    retryTimer = setInterval(() => {
+    CXH.log('知到：暂时没找到播放器，开始等待渲染（前 60 秒每 1.5 秒检查，之后低频持续等待）');
+    const attempt = () => {
+      retryTimer = null;
       retryTries++;
       if (getVideo()) {
-        clearInterval(retryTimer); retryTimer = null;
         CXH.log('第 ' + retryTries + ' 次尝试找到播放器，开始接管');
+        retryTries = 0;
         CXH.zhsVideo.start();
         return;
       }
       if (retryTries === 20) {
         CXH.log('已经等了约 30 秒还没找到 <video>。点面板「诊断」把结果发我。');
       }
-      if (retryTries >= 40) {
-        clearInterval(retryTimer); retryTimer = null;
-        CXH.log('放弃自动接管（等了约 60 秒），这个页面上没找到视频。');
+      if (retryTries === 40) {
+        CXH.log('等了约 60 秒仍未找到 <video>，转入低频等待（每 5 秒检查一次，播放器一出现会自动接管）。');
       }
-    }, 1500);
+      if (retryTries >= 360) {
+        CXH.log('已等待约 30 分钟仍没找到视频，停止自动等待。');
+        retryTries = 0;
+        return;
+      }
+      retryTimer = setTimeout(attempt, retryTries < 40 ? 1500 : 5000);
+    };
+    retryTimer = setTimeout(attempt, 1500);
   }
 
   CXH.zhsVideo = {
@@ -671,6 +810,8 @@
         scheduleRetry();
         return false;
       }
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      retryTries = 0;
       P.started = true;
       P.video = v;
       P.lastChangeAt = Date.now();
@@ -682,7 +823,7 @@
 
       applyRate(true);
       applySilence();
-      v.addEventListener('play', () => { P.everPlayed = true; });
+      bindMedia(v);
 
       if (vcfg().autoPlay) resume('初始化');
       else {
@@ -690,19 +831,19 @@
         CXH.status('等你手动播放', 'idle');
       }
 
-      setInterval(() => { tick().catch(() => {}); }, 1500);
+      setInterval(() => { tick().catch(onTickError); }, 1500);
 
       // 切回来立刻校正一次，别干等下一次心跳。
       // 后台标签页定时器会被浏览器降频（静默 5 分钟后最长一分钟一次），
       // 所以"切回来还暂停着"是正常现象，这一步就是修它的。
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) tick().catch(() => {});
+        if (!document.hidden) tick().catch(onTickError);
       });
       return true;
     },
     goNext() {
       const cat = detectCatalog();
-      return cat ? goNext(cat) : Promise.resolve(false);
+      return cat ? goNext(cat).then((r) => r === 'ok') : Promise.resolve(false);
     },
     state() { return { started: P.started, captcha: P.captchaLatched }; },
   };
